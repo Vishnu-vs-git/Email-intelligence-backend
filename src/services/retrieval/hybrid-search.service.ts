@@ -4,7 +4,7 @@ import { searchKeywordChunks } from "./keyword-search.service.js";
 
 const RRF_K = 60;
 
-interface HybridSearchResult {
+export interface HybridSearchResult {
   id: string;
   content: string;
   pageNumber: number;
