@@ -7,3 +7,137 @@ datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
+
+
+enum EmailStatus {
+  UPLOADED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+enum ChunkEmbeddingStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum AttachmentScanStatus {
+  PENDING
+  SCANNING
+  CLEAN
+  INFECTED
+  ERROR
+}
+enum PageExtractionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum DocumentStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model Email {
+  id          String   @id @default(uuid()) @db.Uuid
+  originalName String
+  storagePath String
+  fileHash    String   @unique
+
+  subject     String?
+  from        String?
+  to          String[]
+  receivedAt  DateTime?
+  attachments Attachment[]
+
+  status EmailStatus @default(UPLOADED)
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model Attachment {
+  id             String   @id @default(uuid()) @db.Uuid
+
+  emailId        String   @db.Uuid
+  email          Email    @relation(fields: [emailId], references: [id], onDelete: Cascade)
+
+  originalName   String
+  mimeType       String?
+  fileSize       BigInt
+  fileHash       String
+
+  storagePath    String
+
+  scanStatus AttachmentScanStatus @default(PENDING)
+  scanResult     String?
+  scannedAt      DateTime?
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  document Document?
+}
+
+model Document {
+  id             String     @id @default(uuid()) @db.Uuid
+
+  attachmentId   String     @unique @db.Uuid
+  attachment     Attachment @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
+
+  originalName   String
+  storageUrl     String
+  fileHash       String
+
+  status DocumentStatus @default(PENDING)
+  pages DocumentPage[]
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+}
+
+model DocumentPage {
+  id             String   @id @default(uuid()) @db.Uuid
+
+  documentId     String   @db.Uuid
+  document       Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  pageNumber     Int
+  extractedText  String?  @db.Text
+
+  extractionStatus PageExtractionStatus @default(PENDING)
+  extractionError  String? @db.Text
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  chunks DocumentChunk[]
+
+  @@unique([documentId, pageNumber])
+}
+
+
+model DocumentChunk {
+  id                String   @id @default(uuid()) @db.Uuid
+
+  documentPageId    String   @db.Uuid
+  documentPage      DocumentPage @relation(fields: [documentPageId], references: [id], onDelete: Cascade)
+
+  chunkIndex        Int
+  content           String   @db.Text
+  tokenCount        Int?
+  startChar         Int?
+  endChar           Int?
+
+  embedding         Unsupported("vector(768)")?
+
+  embeddingStatus   ChunkEmbeddingStatus @default(PENDING)
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([documentPageId, chunkIndex])
+}
+
