@@ -3,7 +3,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import questionRoutes from "./routes/question.routes.js";
-
+import { errorMiddleware } from "./middlewares/error.middleware.js";
 const app = express();
 
 app.use(helmet());
@@ -25,5 +25,5 @@ app.get("/api/health", (_req, res) => {
     environment: process.env.NODE_ENV || "development"
   });
 });
-
+app.use(errorMiddleware);
 export default app;
