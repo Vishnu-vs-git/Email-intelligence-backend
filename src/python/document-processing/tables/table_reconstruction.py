@@ -10,10 +10,6 @@ from table_validation import (
     validate_table,
     display_validation_results
 )
-from table_comparison import (
-    compare_table,
-    display_comparison_results
-)
 
 from collections import Counter
 # --------------------------------------------------
@@ -75,59 +71,84 @@ def is_possible_dash(text: str) -> bool:
 # COLUMN DETECTION
 # --------------------------------------------------
 
-def detect_column(center_x: float) -> int:
-
-    if center_x < BOUNDARIES[0]:
-        return 1
-
-    elif center_x < BOUNDARIES[1]:
-        return 2
-
-    elif center_x < BOUNDARIES[2]:
-        return 3
-
-    return 4
+def detect_column(center_x: float, boundaries=None) -> int:
+    active_boundaries = BOUNDARIES if boundaries is None else boundaries
+    for index, boundary in enumerate(active_boundaries, start=1):
+        if center_x < boundary:
+            return index
+    return len(active_boundaries) + 1
 
 
 # --------------------------------------------------
 # OCR WORD EXTRACTION
 # --------------------------------------------------
 
-def extract_words(image_path: str):
+def extract_words(
+    image_path: str,
+    ocr_tokens=None,
+    *,
+    min_y: int | None = None,
+    max_y: int | None = None,
+    min_x: int | None = None,
+    max_x: int | None = None,
+    column_boundaries=None,
+):
+    """Extract and classify OCR words, reusing precomputed tokens when provided."""
+    active_min_y = MIN_Y if min_y is None else min_y
+    active_max_y = MAX_Y if max_y is None else max_y
+    active_min_x = MIN_X if min_x is None else min_x
+    active_max_x = MAX_X if max_x is None else max_x
+    active_boundaries = BOUNDARIES if column_boundaries is None else list(column_boundaries)
 
-    image = Image.open(image_path)
+    if ocr_tokens is None:
+        image = Image.open(image_path)
 
-    data = pytesseract.image_to_data(
-        image,
-        lang="eng",
-        config="--oem 3 --psm 11",
-        output_type=Output.DICT
-    )
+        data = pytesseract.image_to_data(
+            image,
+            lang="eng",
+            config="--oem 3 --psm 11",
+            output_type=Output.DICT
+        )
+
+        raw_entries = (
+            (
+                str(text).strip(),
+                float(data["conf"][i]),
+                data["left"][i],
+                data["top"][i],
+                data["width"][i],
+                data["height"][i],
+            )
+            for i, text in enumerate(data["text"])
+        )
+    else:
+        raw_entries = (
+            (
+                str(token.text).strip(),
+                float(token.confidence),
+                token.left,
+                token.top,
+                token.width,
+                token.height,
+            )
+            for token in ocr_tokens
+        )
 
     words = []
 
-    for i, text in enumerate(data["text"]):
-
-        text = text.strip()
+    for text, confidence, x, y, width, height in raw_entries:
 
         if not text:
             continue
 
-        confidence = float(data["conf"][i])
-
         if confidence < 0:
             continue
-
-        x = data["left"][i]
-        y = data["top"][i]
-        width = data["width"][i]
-        height = data["height"][i]
 
         center_x = x + width / 2
         center_y = y + height / 2
 
         # Keep only words inside the financial table region.
-        if not MIN_Y <= center_y <= MAX_Y:
+        if not active_min_y <= center_y <= active_max_y:
             continue
 
         # Identify possible dash misrecognitions.
@@ -137,7 +158,7 @@ def extract_words(image_path: str):
         # OpenCV will detect the actual horizontal marks.
         if (
             possible_dash
-            and MIN_X <= center_x <= MAX_X
+            and active_min_x <= center_x <= active_max_x
         ):
             continue
 
@@ -154,9 +175,9 @@ def extract_words(image_path: str):
         # Assign financial columns only to numeric words.
         if (
             word["is_number"]
-            and MIN_X <= center_x <= MAX_X
+            and active_min_x <= center_x <= active_max_x
         ):
-            word["column"] = detect_column(center_x)
+            word["column"] = detect_column(center_x, boundaries=active_boundaries)
 
         words.append(word)
 
@@ -309,17 +330,42 @@ def detect_numeric_notes(image_path, logical_rows):
 # ADD OPENCV-DETECTED DASHES
 # --------------------------------------------------
 
-def add_detected_dashes(words, image_path: str):
+def add_detected_dashes(
+    words,
+    image_path: str,
+    *,
+    row_ys=None,
+    column_boundaries=None,
+    min_x: int | None = None,
+    max_x: int | None = None,
+    min_dash_width: int = 4,
+    suppress_output: bool = False,
+):
     """
     Detect missing dash placeholders using OpenCV
     and add them to the OCR word list.
     """
 
-    print("\nDetecting dash placeholders using OpenCV...")
+    if not suppress_output:
+        print("\nDetecting dash placeholders using OpenCV...")
 
-    detected_dashes = detect_dashes(image_path)
+    detected_dashes = detect_dashes(
+        image_path,
+        row_ys=row_ys,
+        column_boundaries=column_boundaries,
+        min_x=min_x,
+        max_x=max_x,
+        min_dash_width=min_dash_width,
+        suppress_output=suppress_output,
+    )
 
     for dash in detected_dashes:
+        if any(
+            word.get("column") == dash["column"]
+            and abs(word["y"] - dash["y"]) <= 18
+            for word in words
+        ):
+            continue
 
         # Add OpenCV-detected dash as a synthetic word.
         words.append({
@@ -333,10 +379,11 @@ def add_detected_dashes(words, image_path: str):
             "is_dash": True
         })
 
-    print(
-        f"OpenCV dash candidates added: "
-        f"{len(detected_dashes)}"
-    )
+    if not suppress_output:
+        print(
+            f"OpenCV dash candidates added: "
+            f"{len(detected_dashes)}"
+        )
 
     return words
 
@@ -396,24 +443,55 @@ def group_visual_rows(words):
 # --------------------------------------------------
 
 
-def reconstruct_row(row):
+def _order_description_words(description_items, line_tolerance: int = 12) -> str:
+    """Group description words into visual lines (Y) and sort left-to-right (X) per line."""
+    if not description_items:
+        return ""
+    lines = []
+    for word in sorted(description_items, key=lambda item: (item["y"], item["x"])):
+        if not lines:
+            lines.append([word])
+            continue
+        line_y = sum(item["y"] for item in lines[-1]) / len(lines[-1])
+        if abs(word["y"] - line_y) <= line_tolerance:
+            lines[-1].append(word)
+        else:
+            lines.append([word])
+
+    lines.sort(key=lambda line: sum(item["y"] for item in line) / len(line))
+    ordered_words = []
+    for line in lines:
+        line.sort(key=lambda item: item["x"])
+        ordered_words.extend(item["text"] for item in line)
+    return " ".join(ordered_words)
+
+
+def reconstruct_row(
+    row,
+    *,
+    num_columns: int = 4,
+    note_min_x: int | None = NOTE_MIN_X,
+    note_max_x: int | None = NOTE_MAX_X,
+    financial_min_x: int = MIN_X,
+    financial_max_x: int = MAX_X,
+):
 
     words = sorted(
         row["words"],
-        key=lambda word: word["x"]
+        key=lambda word: (word["y"], word["x"])
     )
 
-    description_words = []
+    description_items = []
     note_values = []
 
     columns = {
-        1: [],
-        2: [],
-        3: [],
-        4: []
+        col: []
+        for col in range(1, num_columns + 1)
     }
 
     unassigned_numbers = []
+    has_note_column = note_min_x is not None and note_max_x is not None
+    description_max_x = note_min_x if has_note_column else financial_min_x
 
     for word in words:
 
@@ -427,21 +505,26 @@ def reconstruct_row(row):
                 "source": word.get("source", "tesseract")
             })
 
-        # 2. Numeric note references.
+        # 2. Any token located inside the active note column band or matched to a detected note token.
         elif (
-            word["is_number"]
-            and NOTE_MIN_X <= word["x"] <= NOTE_MAX_X
+            word.get("is_note")
+            or (
+                has_note_column
+                and note_min_x <= word["x"] <= note_max_x
+            )
         ):
 
+            stripped = word["text"].strip()
+            normalized_note = "SoCTE" if stripped.upper() == "SOCTE" else stripped
             note_values.append({
-                "text": word["text"],
+                "text": normalized_note,
                 "x": word["x"],
                 "y": word["y"],
                 "confidence": word["confidence"],
                 "source": word.get("source", "tesseract")
             })
 
-        # 3. SoCTE text note reference.
+        # 3. SoCTE text note reference fallback.
         elif word["text"].strip().upper() == "SOCTE":
 
             note_values.append({
@@ -452,24 +535,36 @@ def reconstruct_row(row):
                 "source": word.get("source", "tesseract")
             })
 
-        # 4. Other unassigned numbers.
-        elif word["is_number"]:
+        # 4. Numbers left of the note/financial boundary belong to the row description
+        # (e.g., dates like "Balance at 1 April 2023" or ranges like "Between 1 and 5 years").
+        elif word["is_number"] and word["x"] < description_max_x:
+
+            description_items.append(word)
+
+        # 5. Other unassigned numbers or malformed tokens inside the financial region.
+        elif word["is_number"] or (financial_min_x <= word["x"] <= financial_max_x):
 
             unassigned_numbers.append({
                 "text": word["text"],
                 "x": word["x"],
                 "y": word["y"],
-                "confidence": word["confidence"]
+                "confidence": word["confidence"],
+                "source": word.get("source", "tesseract"),
+                "reason": (
+                    "unassigned_number"
+                    if word["is_number"]
+                    else "non_numeric_in_financial_region"
+                ),
             })
 
-        # 5. Description words.
+        # 6. Description words.
         else:
 
-            description_words.append(word["text"])
+            description_items.append(word)
 
     return {
         "y": row["center_y"],
-        "description": " ".join(description_words),
+        "description": _order_description_words(description_items),
         "note": note_values,
         "columns": columns,
         "unassigned_numbers": unassigned_numbers
@@ -479,7 +574,16 @@ def reconstruct_row(row):
 # MERGE VISUAL ROWS INTO LOGICAL ROWS
 # --------------------------------------------------
 
-def merge_logical_rows(visual_rows, max_distance=70):
+def merge_logical_rows(
+    visual_rows,
+    max_distance=None,
+    *,
+    num_columns: int = 4,
+    note_min_x: int | None = NOTE_MIN_X,
+    note_max_x: int | None = NOTE_MAX_X,
+    financial_min_x: int = MIN_X,
+    financial_max_x: int = MAX_X,
+):
     """
     Merge description-only visual rows with their nearest
     financial anchor row.
@@ -489,7 +593,14 @@ def merge_logical_rows(visual_rows, max_distance=70):
     """
 
     reconstructed = [
-        reconstruct_row(row)
+        reconstruct_row(
+            row,
+            num_columns=num_columns,
+            note_min_x=note_min_x,
+            note_max_x=note_max_x,
+            financial_min_x=financial_min_x,
+            financial_max_x=financial_max_x,
+        )
         for row in visual_rows
     ]
 
@@ -500,7 +611,7 @@ def merge_logical_rows(visual_rows, max_distance=70):
 
         has_values = any(
             row["columns"][column]
-            for column in range(1, 5)
+            for column in range(1, num_columns + 1)
         )
 
         if has_values:
@@ -515,8 +626,18 @@ def merge_logical_rows(visual_rows, max_distance=70):
             # Preserve description detected on the same row.
             if row["description"]:
                 anchors[-1]["description_parts"].append(
-                    row["description"]
+                    (row["y"], row["description"])
                 )
+
+    if max_distance is None:
+        anchor_ys = sorted(anchor["row"]["y"] for anchor in anchors)
+        gaps = [b - a for a, b in zip(anchor_ys, anchor_ys[1:]) if b > a]
+        if gaps:
+            effective_max_distance = max(24.0, min(50.0, min(gaps) * 0.85))
+        else:
+            effective_max_distance = 38.0
+    else:
+        effective_max_distance = max_distance
 
     # Match description-only rows to their nearest anchor.
     for index, row in enumerate(reconstructed):
@@ -527,7 +648,7 @@ def merge_logical_rows(visual_rows, max_distance=70):
         # Skip rows that already contain financial values.
         has_values = any(
             row["columns"][column]
-            for column in range(1, 5)
+            for column in range(1, num_columns + 1)
         )
 
         if has_values:
@@ -541,7 +662,7 @@ def merge_logical_rows(visual_rows, max_distance=70):
                 row["y"] - anchor["row"]["y"]
             )
 
-            if distance <= max_distance:
+            if distance <= effective_max_distance:
                 candidates.append({
                     "anchor": anchor,
                     "distance": distance
@@ -577,7 +698,7 @@ def merge_logical_rows(visual_rows, max_distance=70):
         nearest_anchor = nearest_candidates[0]["anchor"]
 
         nearest_anchor["description_parts"].append(
-            row["description"]
+            (row["y"], row["description"])
         )
 
     # Build final logical rows.
@@ -585,9 +706,10 @@ def merge_logical_rows(visual_rows, max_distance=70):
 
     for anchor in anchors:
 
-        description = " ".join(
-            anchor["description_parts"]
-        )
+        ordered_parts = [
+            text for _, text in sorted(anchor["description_parts"], key=lambda item: item[0])
+        ]
+        description = " ".join(ordered_parts)
 
         logical_rows.append({
             "y": anchor["row"]["y"],
@@ -727,6 +849,8 @@ def main():
 
     # Compare against ground truth.
     print("\nComparing reconstructed table with ground truth...")
+
+    from table_comparison import compare_table, display_comparison_results
 
     comparison_results = compare_table(logical_rows)
 

@@ -50,18 +50,12 @@ THRESHOLD_VALUE = 160
 # DETECT FINANCIAL COLUMN
 # --------------------------------------------------
 
-def detect_column(center_x: float) -> int:
-
-    if center_x < BOUNDARIES[0]:
-        return 1
-
-    elif center_x < BOUNDARIES[1]:
-        return 2
-
-    elif center_x < BOUNDARIES[2]:
-        return 3
-
-    return 4
+def detect_column(center_x: float, boundaries=None) -> int:
+    active_boundaries = BOUNDARIES if boundaries is None else boundaries
+    for index, boundary in enumerate(active_boundaries, start=1):
+        if center_x < boundary:
+            return index
+    return len(active_boundaries) + 1
 
 
 # --------------------------------------------------
@@ -122,7 +116,17 @@ def detect_horizontal_marks(image):
 # SEARCH FOR DASHES IN TARGET ROWS
 # --------------------------------------------------
 
-def detect_dashes(image_path: str):
+def detect_dashes(
+    image_path: str,
+    *,
+    row_ys=None,
+    column_boundaries=None,
+    min_x: int | None = None,
+    max_x: int | None = None,
+    row_tolerance: int = ROW_TOLERANCE,
+    min_dash_width: int = MIN_WIDTH,
+    suppress_output: bool = False,
+):
 
     image = cv2.imread(image_path)
 
@@ -131,20 +135,30 @@ def detect_dashes(image_path: str):
             f"Could not read image: {image_path}"
         )
 
-    image_height, image_width = image.shape[:2]
+    image_height, _ = image.shape[:2]
+    active_min_x = MIN_X if min_x is None else min_x
+    active_max_x = MAX_X if max_x is None else max_x
+    active_boundaries = BOUNDARIES if column_boundaries is None else list(column_boundaries)
+
+    if row_ys is None:
+        scan_targets = list(TARGET_ROWS.items())
+    else:
+        scan_targets = [(f"Y={round(y)}", round(y)) for y in sorted(set(round(v) for v in row_ys))]
 
     all_results = []
 
-    print("\nOPENCV DASH DETECTION")
-    print("=" * 75)
+    if not suppress_output:
+        print("\nOPENCV DASH DETECTION")
+        print("=" * 75)
 
-    for row_name, row_y in TARGET_ROWS.items():
+    for row_name, row_y in scan_targets:
 
-        print(f"\nRow: {row_name}")
-        print("-" * 75)
+        if not suppress_output:
+            print(f"\nRow: {row_name}")
+            print("-" * 75)
 
-        y_start = max(0, row_y - ROW_TOLERANCE)
-        y_end = min(image_height, row_y + ROW_TOLERANCE)
+        y_start = max(0, row_y - row_tolerance)
+        y_end = min(image_height, row_y + row_tolerance)
 
         # Crop only the target row.
         row_image = image[y_start:y_end, :]
@@ -155,15 +169,26 @@ def detect_dashes(image_path: str):
 
         for mark in marks:
 
+            if mark["width"] < min_dash_width:
+                continue
+
             # Convert local row coordinates to full image coordinates.
             actual_y = mark["y"] + y_start
             center_x = mark["x"]
 
             # Ignore marks outside the financial table.
-            if not MIN_X <= center_x <= MAX_X:
+            if not active_min_x <= center_x <= active_max_x:
                 continue
 
-            column = detect_column(center_x)
+            # Avoid duplicate detections when adjacent row scan windows overlap.
+            if any(
+                abs(existing["x"] - center_x) <= 8
+                and abs(existing["y"] - actual_y) <= 8
+                for existing in all_results
+            ):
+                continue
+
+            column = detect_column(center_x, boundaries=active_boundaries)
 
             result = {
                 "row": row_name,
@@ -178,23 +203,25 @@ def detect_dashes(image_path: str):
             row_results.append(result)
             all_results.append(result)
 
-        if not row_results:
-            print("No horizontal marks detected.")
-            continue
+        if not suppress_output:
+            if not row_results:
+                print("No horizontal marks detected.")
+                continue
 
-        for item in row_results:
+            for item in row_results:
 
-            print(
-                f"Column {item['column']} | "
-                f"X={item['x']} | "
-                f"Y={item['y']} | "
-                f"Width={item['width']} | "
-                f"Height={item['height']} | "
-                f"Aspect Ratio={item['aspect_ratio']}"
-            )
+                print(
+                    f"Column {item['column']} | "
+                    f"X={item['x']} | "
+                    f"Y={item['y']} | "
+                    f"Width={item['width']} | "
+                    f"Height={item['height']} | "
+                    f"Aspect Ratio={item['aspect_ratio']}"
+                )
 
-    print("\n" + "=" * 75)
-    print(f"Total candidate marks detected: {len(all_results)}")
+    if not suppress_output:
+        print("\n" + "=" * 75)
+        print(f"Total candidate marks detected: {len(all_results)}")
 
     return all_results
 

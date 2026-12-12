@@ -1,15 +1,14 @@
 
-import ai from "../../config/gemini.js";
+import {
+  DEFAULT_GENERATION_MODEL,
+  generateContentWithRetry,
+} from "../../config/gemini.js";
 import type { HybridSearchResult } from "./hybrid-search.service.js";
-import { ApiError } from "../../utils/api-error.js";
 
 const GENERATION_MODEL =
-  process.env.GEMINI_GENERATION_MODEL || "gemini-3.8-flash";
+  process.env.GEMINI_RERANK_MODEL || DEFAULT_GENERATION_MODEL;
 
 const MAX_SCORE = 100;
-const MAX_RETRY_ATTEMPTS = 3;
-
-const RETRYABLE_STATUS_CODES = [429, 500, 503, 504];
 
 interface GeminiRerankingResult {
   index: number;
@@ -22,70 +21,6 @@ interface GeminiRerankingResponse {
 
 export interface RerankedResult extends HybridSearchResult {
   relevanceScore: number;
-}
-
-// Generate Gemini response with retry handling.
-async function generateRerankingWithRetry(prompt: string) {
-  for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
-    try {
-      return await ai.models.generateContent({
-        model: GENERATION_MODEL,
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-        },
-      });
-    } catch (error) {
-      const status =
-        typeof error === "object" &&
-        error !== null &&
-        "status" in error
-          ? Number(error.status)
-          : undefined;
-
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-
-      const isDailyQuotaExceeded =
-        status === 429 &&
-        /per day|daily quota|requests per day/i.test(errorMessage);
-
-      // Daily quota exhaustion cannot be fixed by short retries.
-      if (isDailyQuotaExceeded) {
-        throw new ApiError(
-          429,
-          "Gemini daily quota exceeded. Please try again after the quota resets."
-        );
-      }
-
-      const isRetryable = RETRYABLE_STATUS_CODES.includes(
-        status ?? 0
-      );
-
-      if (!isRetryable) {
-        throw error;
-      }
-
-      if (attempt === MAX_RETRY_ATTEMPTS) {
-        throw new ApiError(
-          status === 429 ? 429 : 503,
-          status === 429
-            ? "Gemini rate limit exceeded. Please try again later."
-            : "AI service is temporarily unavailable. Please try again later."
-        );
-      }
-
-      const delay = 1000 * Math.pow(2, attempt - 1);
-
-      console.log(
-        `Gemini reranking error ${status}. Attempt ${attempt}/${MAX_RETRY_ATTEMPTS}. Retrying in ${delay}ms...`
-      );
-
-      await new Promise((resolve) => setTimeout(resolve, delay));
-    }
-  }
-
-  throw new Error("Gemini reranking failed after retries");
 }
 
 export async function rerankChunks(
@@ -140,7 +75,12 @@ Do not invent information.
 `;
 
   // 3. Request relevance scores from Gemini with retry handling.
-  const response = await generateRerankingWithRetry(prompt);
+  const response = await generateContentWithRetry({
+    model: GENERATION_MODEL,
+    contents: prompt,
+    responseMimeType: "application/json",
+    label: "Gemini reranking",
+  });
 
   // 4. Extract Gemini response.
   const responseText = response.text?.trim();

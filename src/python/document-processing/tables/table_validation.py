@@ -1,4 +1,6 @@
 
+import re
+
 CONFIDENCE_THRESHOLD = 85.0
 
 
@@ -35,19 +37,37 @@ def validate_table(logical_rows):
 
             note_count += 1
 
-            # Accept numeric references and SoCTE.
+            # Accept integer, dotted numeric (e.g. 12.2), and textual references (e.g. SoCTE).
             if not (
                 note_text.isdigit()
+                or bool(re.fullmatch(r"\d{1,2}\.\d{1,2}", note_text))
+                or note.get("note_type") == "textual"
                 or note_text.upper() == "SOCTE"
             ):
                 issues.append(
                     f"Unexpected note reference: {note_text}"
                 )
 
+            if (
+                note.get("needs_review")
+                or note.get("status") == "MATCHED_LOW_CONFIDENCE"
+            ):
+                note_conf = note.get("ocr_confidence", note.get("confidence"))
+                issues.append(
+                    f"Low-confidence or uncertain note reference requires review: "
+                    f"{note_text} ({note_conf})"
+                )
+
         # 3. Validate financial values.
         all_values = []
+        missing_columns = []
 
-        for column_number, values in row["columns"].items():
+        for column_number in sorted(row["columns"].keys()):
+            values = row["columns"][column_number]
+
+            if not values:
+                missing_columns.append(column_number)
+                continue
 
             for value in values:
 
@@ -55,10 +75,17 @@ def validate_table(logical_rows):
 
                 source = value.get("source", "tesseract")
 
-                # Validate Tesseract OCR confidence.
-                if source == "tesseract":
+                # Validate Tesseract OCR confidence (full-page and targeted cell crop).
+                if source in {"tesseract", "tesseract_cell_crop"}:
 
                     tesseract_values += 1
+                    value_text = str(value.get("text", ""))
+
+                    if value_text.count("(") != value_text.count(")"):
+                        issues.append(
+                            f"Unbalanced parentheses in Column "
+                            f"{column_number}: {value_text}"
+                        )
 
                     confidence = value.get("confidence")
 
@@ -66,15 +93,21 @@ def validate_table(logical_rows):
 
                         issues.append(
                             f"Missing OCR confidence in Column "
-                            f"{column_number}: {value['text']}"
+                            f"{column_number}: {value_text}"
                         )
 
                     elif confidence < CONFIDENCE_THRESHOLD:
 
                         issues.append(
                             f"Low OCR confidence in Column "
-                            f"{column_number}: {value['text']} "
+                            f"{column_number}: {value_text} "
                             f"({confidence})"
+                        )
+
+                    if value.get("recovery_decision") == "UNRECOVERED":
+                        issues.append(
+                            f"Unrecovered financial value in Column "
+                            f"{column_number}: {value_text}"
                         )
 
                 # Validate OpenCV-detected marks separately.
@@ -96,10 +129,17 @@ def validate_table(logical_rows):
                         f"{column_number}: {source}"
                     )
 
-        # 4. Check whether all financial columns are blank.
+        # 4. Check whether financial columns are blank (all or individual missing cells).
         if not all_values:
 
             issues.append("No financial values detected")
+
+        else:
+
+            for column_number in missing_columns:
+                issues.append(
+                    f"Missing financial value in Column {column_number}"
+                )
 
         # 5. Check unassigned numbers.
         if row["unassigned_numbers"]:
@@ -114,13 +154,33 @@ def validate_table(logical_rows):
                 + unassigned_values
             )
 
-        # 6. Check ambiguous descriptions.
+        # 6. Check ambiguous descriptions and failed recovery attempts.
         if row.get("ambiguous_descriptions"):
 
             issues.append(
                 "Ambiguous descriptions require review: "
                 + ", ".join(row["ambiguous_descriptions"])
             )
+
+        desc_recovery = row.get("description_recovery")
+        if desc_recovery and desc_recovery.get("needs_review"):
+            issues.append(
+                "Truncated description recovery failed; manual review required: "
+                + str(desc_recovery.get("original_description", ""))
+            )
+
+        for rec in row.get("cell_recovery_attempts", []):
+            if rec.get("needs_review") and rec.get("trigger_reason") == "missing_cell":
+                low_candidates = [
+                    f"{cand['text']} ({cand['confidence']}%)"
+                    for attempt in rec.get("attempts", [])
+                    for cand in attempt.get("candidates", [])
+                ]
+                if low_candidates:
+                    issues.append(
+                        f"Low-confidence/unaccepted recovery candidates in Column "
+                        f"{rec['column']}: {', '.join(low_candidates[:3])}"
+                    )
 
         # 7. Store validation result.
         validation_results.append({

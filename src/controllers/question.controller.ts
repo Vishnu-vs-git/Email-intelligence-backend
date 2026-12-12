@@ -8,7 +8,6 @@ export async function askQuestionController(
   next: NextFunction
 ): Promise<void> {
   try {
-    // 1. Validate the incoming request
     const validationResult = askQuestionSchema.safeParse(req.body);
 
     if (!validationResult.success) {
@@ -20,13 +19,14 @@ export async function askQuestionController(
       return;
     }
 
-    // 2. Extract the validated question
-    const { question } = validationResult.data;
+    const { question, documentId, contentType, pageNumber, maxContextChunks } =
+      validationResult.data;
 
-    // 3. Execute the AI question-answering pipeline
-    const result = await answerQuestion(question);
+    const result = await answerQuestion(question, {
+      filters: { documentId, contentType, pageNumber },
+      maxContextChunks,
+    });
 
-    // 4. Return the result
     res.status(200).json({
       success: true,
       message: "Question answered successfully",

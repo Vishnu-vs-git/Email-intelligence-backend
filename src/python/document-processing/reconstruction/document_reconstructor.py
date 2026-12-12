@@ -1,0 +1,440 @@
+"""Document extraction orchestrator and hierarchical structure reconstruction."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Sequence
+
+import pymupdf
+
+DOC_PROC_DIR = Path(__file__).resolve().parent.parent
+TABLES_DIR = DOC_PROC_DIR / "tables"
+if str(DOC_PROC_DIR) not in sys.path:
+    sys.path.insert(0, str(DOC_PROC_DIR))
+if str(TABLES_DIR) not in sys.path:
+    sys.path.insert(0, str(TABLES_DIR))
+
+from charts.chart_extractor import extract_page_charts  # noqa: E402
+from extraction.image_extractor import extract_page_images  # noqa: E402
+from extraction.narrative_extractor import (  # noqa: E402
+    extract_narrative_content,
+    render_page_image,
+    run_ocr_psm3,
+)
+from extraction.page_classifier import classify_page  # noqa: E402
+from extraction.pdf_inspector import RENDER_DPI, inspect_page  # noqa: E402
+from financial_table_pipeline import (  # noqa: E402
+    FinancialTableResult,
+    run_financial_table_pipeline,
+)
+
+
+def _compute_file_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pymupdf_words_as_ocr_tokens(page: pymupdf.Page, scale: float) -> list[dict[str, Any]]:
+    """Extract PyMuPDF word tuples formatted identically to OCR word dictionaries."""
+    tokens: list[dict[str, Any]] = []
+    # (x0, y0, x1, y1, "word", block_no, line_no, word_no)
+    for item in page.get_text("words"):
+        x0, y0, x1, y1, word, block_no, line_no, _word_no = item
+        text = str(word).strip()
+        if not text:
+            continue
+        left = round(x0 * scale)
+        top = round(y0 * scale)
+        right = round(x1 * scale)
+        bottom = round(y1 * scale)
+        tokens.append(
+            {
+                "text": text,
+                "left": left,
+                "top": top,
+                "right": right,
+                "bottom": bottom,
+                "width": max(1, right - left),
+                "height": max(1, bottom - top),
+                "confidence": 100.0,
+                "block_num": int(block_no),
+                "par_num": 0,
+                "line_num": int(line_no),
+            }
+        )
+    return tokens
+
+
+def _serialize_financial_table(
+    table_result: FinancialTableResult,
+    page_number: int,
+    num_headers_tokens: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    num_cols = len(table_result.column_boundaries) + 1
+    top_y, bottom_y = (
+        table_result.table_y_bounds
+        if table_result.table_y_bounds is not None
+        else (0, 3300)
+    )
+
+    # Capture compact column header summary immediately above top_y.
+    header_lines: dict[int, list[dict[str, Any]]] = {}
+    for tok in num_headers_tokens:
+        cy = (float(tok["top"]) + float(tok["bottom"])) / 2.0
+        if max(0.0, top_y - 220.0) <= cy <= top_y + 6.0:
+            row_bucket = round(cy / 24.0)
+            header_lines.setdefault(row_bucket, []).append(tok)
+
+    header_rows: list[str] = []
+    for bucket in sorted(header_lines):
+        ordered = sorted(header_lines[bucket], key=lambda item: item["left"])
+        header_rows.append(" ".join(str(item["text"]) for item in ordered))
+
+    # Project OCR header tokens above top_y into exact financial column intervals.
+    bounds = list(table_result.column_boundaries)
+    col_intervals: list[tuple[float, float]] = []
+    min_fin_x = max(0.0, (bounds[0] - 260.0) if bounds else 850.0)
+    prev_x = min_fin_x
+    for b in bounds:
+        col_intervals.append((prev_x, float(b)))
+        prev_x = float(b)
+    col_intervals.append((prev_x, 9999.0))
+
+    col_token_buckets: list[list[tuple[float, float, str]]] = [[] for _ in range(num_cols)]
+    for tok in num_headers_tokens:
+        cy = (float(tok["top"]) + float(tok["bottom"])) / 2.0
+        if not (max(0.0, top_y - 260.0) <= cy <= top_y + 10.0):
+            continue
+        t_left = float(tok["left"])
+        t_right = float(tok["right"])
+        t_text = str(tok["text"]).strip()
+        if not t_text or t_right < min_fin_x - 30.0:
+            continue
+        # Match tokens overlapping each column interval; spanning multi-col date headers match both sub-columns.
+        for c_idx, (c_start, c_end) in enumerate(col_intervals):
+            overlap = min(t_right, c_end) - max(t_left, c_start)
+            width = max(1.0, t_right - t_left)
+            if overlap >= 12.0 or (c_start <= (t_left + t_right) / 2.0 <= c_end) or (overlap / width >= 0.25):
+                col_token_buckets[c_idx].append((cy, t_left, t_text))
+
+    column_labels: list[str] = []
+    for c_idx, bucket_tokens in enumerate(col_token_buckets, start=1):
+        ordered = sorted(bucket_tokens, key=lambda item: (round(item[0] / 22.0), item[1]))
+        label = " ".join(item[2] for item in ordered).strip()
+        column_labels.append(label if label else f"Col{c_idx}")
+
+    serialized_rows: list[dict[str, Any]] = []
+    for row in table_result.rows:
+        cells: dict[str, dict[str, Any]] = {}
+        for col_idx in range(1, num_cols + 1):
+            entries = row["columns"].get(col_idx, [])
+            if not entries:
+                cells[str(col_idx)] = {
+                    "text": None,
+                    "status": "MISSING",
+                    "confidence": None,
+                    "source": None,
+                }
+            else:
+                val = entries[0]
+                cells[str(col_idx)] = {
+                    "text": " ".join(e["text"] for e in entries),
+                    "confidence": val.get("confidence"),
+                    "source": val.get("source"),
+                    "is_dash": val.get("text") == "—",
+                    "recovered": val.get("recovered", False),
+                    "original_text": val.get("original_text"),
+                    "original_confidence": val.get("original_confidence"),
+                }
+
+        serialized_rows.append(
+            {
+                "row_number": row["row_number"],
+                "y": row["y"],
+                "description": row["description"],
+                "notes": [
+                    {
+                        "text": n.get("normalized_value") or n.get("text"),
+                        "original_text": n.get("original_text"),
+                        "note_type": n.get("note_type"),
+                        "ocr_confidence": n.get("ocr_confidence"),
+                        "association_confidence": n.get("association_confidence"),
+                        "status": n.get("status"),
+                        "needs_review": n.get("needs_review", False),
+                    }
+                    for n in row.get("note", [])
+                ],
+                "cells": cells,
+                "unassigned_tokens": row.get("unassigned_numbers", []),
+                "validation": row.get("validation", {}),
+            }
+        )
+
+    table_bbox = [
+        0,
+        int(top_y),
+        int(max(table_result.column_boundaries, default=2000) + 350),
+        int(bottom_y),
+    ]
+
+    return {
+        "table_id": f"p{page_number}_table_1",
+        "page_number": page_number,
+        "bbox": table_bbox,
+        "num_columns": num_cols,
+        "column_boundaries": list(table_result.column_boundaries),
+        "note_column_band": (
+            list(table_result.note_column_band)
+            if table_result.note_column_band is not None
+            else None
+        ),
+        "table_y_bounds": [int(top_y), int(bottom_y)],
+        "header_lines": header_rows,
+        "column_labels": column_labels,
+        "rows": serialized_rows,
+        "note_associations": table_result.note_associations,
+        "review_items": table_result.review_items,
+        "summary": table_result.summary,
+        "extraction_method": "financial_table_pipeline",
+    }
+
+
+def process_pdf_document(
+    pdf_path: str | Path,
+    *,
+    output_dir: str | Path,
+    document_id: str | None = None,
+    pages: Sequence[int] | None = None,
+    dpi: int = RENDER_DPI,
+    keep_rendered_pages: bool = False,
+) -> dict[str, Any]:
+    """Orchestrate multi-page inspection, classification, extraction, and document reconstruction."""
+    resolved_pdf = Path(pdf_path).resolve()
+    if not resolved_pdf.is_file():
+        raise FileNotFoundError(f"PDF not found: {resolved_pdf}")
+
+    out_root = Path(output_dir).resolve()
+    images_dir = out_root / "images"
+    charts_dir = out_root / "charts"
+    renders_dir = out_root / "rendered_pages"
+    out_root.mkdir(parents=True, exist_ok=True)
+    renders_dir.mkdir(parents=True, exist_ok=True)
+
+    doc_sha256 = _compute_file_sha256(resolved_pdf)
+    doc = pymupdf.open(str(resolved_pdf))
+    scale = dpi / 72.0
+
+    try:
+        total_pages = len(doc)
+        if pages is not None:
+            target_pages = sorted({p for p in pages if 1 <= p <= total_pages})
+        else:
+            target_pages = list(range(1, total_pages + 1))
+
+        seen_image_hashes: dict[str, str] = {}
+        reconstructed_pages: list[dict[str, Any]] = []
+        heading_hierarchy: list[dict[str, Any]] = []
+        all_tables: list[dict[str, Any]] = []
+        all_charts: list[dict[str, Any]] = []
+        all_images: list[dict[str, Any]] = []
+        all_warnings: list[str] = []
+        all_errors: list[dict[str, Any]] = []
+
+        for page_num in target_pages:
+            page_warnings: list[str] = []
+            try:
+                page = doc[page_num - 1]
+                inspection = asdict(inspect_page(page, page_num, dpi=dpi))
+
+                # 1. Extract embedded raster images.
+                page_images = extract_page_images(
+                    doc,
+                    page,
+                    page_num,
+                    output_dir=images_dir,
+                    source_document=resolved_pdf.name,
+                    seen_hashes=seen_image_hashes,
+                    dpi=dpi,
+                )
+
+                # 2. Render once when OCR or visual/chart/table inspection is needed.
+                page_image = None
+                rendered_path: Path | None = None
+                if (
+                    inspection["requires_ocr"]
+                    or inspection["drawing_count"] > 40
+                    or inspection["image_count"] > 0
+                ):
+                    page_image = render_page_image(page, dpi=dpi)
+                    rendered_path = renders_dir / f"page_{page_num:03d}_300dpi.png"
+                    page_image.save(str(rendered_path), format="PNG")
+
+                # 3. Get layout tokens ONCE (PyMuPDF if extractable text, else Tesseract PSM 3).
+                if inspection["has_extractable_text"]:
+                    layout_tokens = _pymupdf_words_as_ocr_tokens(page, scale)
+                    ocr_conf = 100.0
+                else:
+                    assert page_image is not None
+                    layout_tokens, ocr_conf, detected_rot = run_ocr_psm3(page_image)
+                    if detected_rot:
+                        inspection["rotation"] = (inspection["rotation"] + detected_rot) % 360
+
+                # 4. Extract chart candidates anchored by Figure/Chart titles.
+                page_charts = (
+                    extract_page_charts(
+                        page_image,
+                        page_num,
+                        ocr_words_psm3=layout_tokens,
+                        output_dir=charts_dir,
+                        source_document=resolved_pdf.name,
+                    )
+                    if page_image is not None
+                    else []
+                )
+
+                # 5. Classify page multi-label content types.
+                classification = classify_page(
+                    inspection=inspection,
+                    tokens=layout_tokens,
+                    images=page_images,
+                    charts=page_charts,
+                )
+
+                # 6. Extract financial tables when classified as FINANCIAL_TABLE.
+                page_tables: list[dict[str, Any]] = []
+                excluded_bboxes: list[tuple[float, float, float, float]] = [
+                    tuple(float(v) for v in c["bbox"]) for c in page_charts
+                ]
+                for img_rec in page_images:
+                    if int(img_rec.get("width", 0)) >= 48 and int(img_rec.get("height", 0)) >= 48:
+                        excluded_bboxes.append(tuple(float(v) for v in img_rec["bbox"]))
+
+                if "FINANCIAL_TABLE" in classification["labels"] and rendered_path is not None:
+                    try:
+                        table_res = run_financial_table_pipeline(rendered_path)
+                        serialized_table = _serialize_financial_table(
+                            table_res, page_num, layout_tokens
+                        )
+                        page_tables.append(serialized_table)
+                        excluded_bboxes.append(
+                            tuple(float(v) for v in serialized_table["bbox"])
+                        )
+                    except Exception as table_exc:
+                        msg = f"Financial table extraction failed on page {page_num}: {table_exc}"
+                        page_warnings.append(msg)
+                        all_warnings.append(msg)
+
+                # 7. Extract narrative text excluding tables, charts, and embedded images.
+                narrative = extract_narrative_content(
+                    page,
+                    page_num,
+                    has_extractable_text=inspection["has_extractable_text"],
+                    page_image=page_image,
+                    ocr_words_psm3=layout_tokens,
+                    ocr_confidence=ocr_conf,
+                    excluded_bboxes=excluded_bboxes,
+                    dpi=dpi,
+                )
+                page_warnings.extend(narrative.get("warnings", []))
+
+                if rendered_path is not None and not keep_rendered_pages and rendered_path.exists():
+                    try:
+                        os.remove(rendered_path)
+                    except OSError:
+                        pass
+
+                for h in narrative.get("headings", []):
+                    heading_hierarchy.append(
+                        {
+                            "page_number": page_num,
+                            "level": h["level"],
+                            "text": h["text"],
+                            "bbox": h["bbox"],
+                        }
+                    )
+
+                all_tables.extend(page_tables)
+                all_charts.extend(page_charts)
+                all_images.extend(page_images)
+                all_warnings.extend(narrative.get("warnings", []))
+
+                reconstructed_pages.append(
+                    {
+                        "page_number": page_num,
+                        "printed_page_number": narrative.get("printed_page_number"),
+                        "status": "COMPLETED",
+                        "error": None,
+                        "inspection": inspection,
+                        "classification": classification,
+                        "narrative": narrative,
+                        "tables": page_tables,
+                        "charts": page_charts,
+                        "images": page_images,
+                        "warnings": page_warnings,
+                    }
+                )
+            except Exception as page_exc:
+                err_rec = {
+                    "page_number": page_num,
+                    "error": str(page_exc),
+                }
+                all_errors.append(err_rec)
+                reconstructed_pages.append(
+                    {
+                        "page_number": page_num,
+                        "printed_page_number": None,
+                        "status": "FAILED",
+                        "error": str(page_exc),
+                        "inspection": None,
+                        "classification": {
+                            "labels": ["UNKNOWN"],
+                            "primary_label": "UNKNOWN",
+                            "confidence": 0.0,
+                            "evidence": {},
+                        },
+                        "narrative": None,
+                        "tables": [],
+                        "charts": [],
+                        "images": [],
+                        "warnings": [],
+                    }
+                )
+
+        if not keep_rendered_pages and renders_dir.exists():
+            try:
+                renders_dir.rmdir()
+            except OSError:
+                pass
+
+        return {
+            "document_metadata": {
+                "document_id": document_id,
+                "file_name": resolved_pdf.name,
+                "file_path": str(resolved_pdf),
+                "file_sha256": doc_sha256,
+                "total_pages": total_pages,
+                "processed_pages": sum(
+                    1 for p in reconstructed_pages if p["status"] == "COMPLETED"
+                ),
+                "failed_pages": sum(
+                    1 for p in reconstructed_pages if p["status"] == "FAILED"
+                ),
+                "pdf_metadata": dict(doc.metadata or {}),
+            },
+            "heading_hierarchy": heading_hierarchy,
+            "pages": reconstructed_pages,
+            "tables": all_tables,
+            "charts": all_charts,
+            "images": all_images,
+            "warnings": all_warnings,
+            "errors": all_errors,
+        }
+    finally:
+        doc.close()

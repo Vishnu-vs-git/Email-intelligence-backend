@@ -1,7 +1,7 @@
 
 import "dotenv/config";
 
-import {generateEmbedding} from "../src/services/embedding/embedding.service"
+import { generateEmbedding } from "../src/services/embedding/embedding.service.js";
 async function testEmbedding() {
   try {
     const sampleText =

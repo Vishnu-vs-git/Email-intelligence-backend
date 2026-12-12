@@ -53,95 +53,137 @@ enum DocumentStatus {
   FAILED
 }
 
+enum ProcessingJobType {
+  EMAIL_PROCESS
+  ATTACHMENT_SECURITY
+  PDF_EXTRACTION
+  EMBEDDING_GENERATION
+}
+
+enum ProcessingJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
 model Email {
-  id          String   @id @default(uuid()) @db.Uuid
+  id           String       @id @default(uuid()) @db.Uuid
   originalName String
-  storagePath String
-  fileHash    String   @unique
+  storagePath  String
+  fileHash     String       @unique
 
-  subject     String?
-  from        String?
-  to          String[]
-  receivedAt  DateTime?
-  attachments Attachment[]
+  subject      String?
+  from         String?
+  to           String[]
+  receivedAt   DateTime?
+  attachments  Attachment[]
 
-  status EmailStatus @default(UPLOADED)
-  scanStatus EmailScanStatus @default(PENDING)
-scanResult String? @db.Text
-scannedAt  DateTime?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  status       EmailStatus     @default(UPLOADED)
+  scanStatus   EmailScanStatus @default(PENDING)
+  scanResult   String?         @db.Text
+  scannedAt    DateTime?
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
 }
 
 model Attachment {
-  id             String   @id @default(uuid()) @db.Uuid
+  id                  String                   @id @default(uuid()) @db.Uuid
 
-  emailId        String   @db.Uuid
-  email          Email    @relation(fields: [emailId], references: [id], onDelete: Cascade)
+  emailId             String                   @db.Uuid
+  email               Email                    @relation(fields: [emailId], references: [id], onDelete: Cascade)
 
-  originalName   String
-  mimeType       String?
-  fileSize       BigInt
-  fileHash       String
-   approvalStatus       AttachmentApprovalStatus @default(PENDING)
-approvedStoragePath  String?
-approvedAt           DateTime?
-  storagePath    String
+  originalName        String
+  mimeType            String?
+  fileSize            BigInt
+  fileHash            String
+  approvalStatus      AttachmentApprovalStatus @default(PENDING)
+  approvedStoragePath String?
+  approvedAt          DateTime?
+  storagePath         String
 
-  scanStatus AttachmentScanStatus @default(PENDING)
-  scanResult     String?
-  scannedAt      DateTime?
+  scanStatus          AttachmentScanStatus     @default(PENDING)
+  scanResult          String?
+  scannedAt           DateTime?
 
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-  document Document?
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+  document            Document?
+
   @@unique([emailId, fileHash])
 }
 
 model Document {
-  id             String     @id @default(uuid()) @db.Uuid
+  id              String           @id @default(uuid()) @db.Uuid
 
-  attachmentId   String     @unique @db.Uuid
-  attachment     Attachment @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
+  attachmentId    String           @unique @db.Uuid
+  attachment      Attachment       @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
 
-  originalName   String
-  storageUrl     String
-  fileHash       String
+  originalName    String
+  storageUrl      String
+  fileHash        String
+  pageCount       Int?
+  metadata        Json?
+  processingError String?          @db.Text
+  processedAt     DateTime?
 
-  status DocumentStatus @default(PENDING)
-  pages DocumentPage[]
-  createdAt      DateTime   @default(now())
-  updatedAt      DateTime   @updatedAt
+  status          DocumentStatus   @default(PENDING)
+  pages           DocumentPage[]
+  tables          ExtractedTable[]
+  charts          ExtractedChart[]
+  images          ExtractedImage[]
+  jobs            ProcessingJob[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
 }
 
 model DocumentPage {
-  id             String   @id @default(uuid()) @db.Uuid
+  id                     String               @id @default(uuid()) @db.Uuid
 
-  documentId     String   @db.Uuid
-  document       Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  documentId             String               @db.Uuid
+  document               Document             @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
-  pageNumber     Int
-  extractedText  String?  @db.Text
+  pageNumber             Int
+  printedPageNumber      String?
+  extractedText          String?              @db.Text
+  classification         String[]             @default([])
+  classificationConf     Float?
+  classificationEvidence Json?
+  extractionMethod       String?
+  extractionConfidence   Float?
+  width                  Float?
+  height                 Float?
+  rotation               Int?
+  structuredContent      Json?
 
-  extractionStatus PageExtractionStatus @default(PENDING)
-  extractionError  String? @db.Text
+  extractionStatus       PageExtractionStatus @default(PENDING)
+  extractionError        String?              @db.Text
 
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-  chunks DocumentChunk[]
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+  chunks                 DocumentChunk[]
+  tables                 ExtractedTable[]
+  charts                 ExtractedChart[]
+  images                 ExtractedImage[]
 
   @@unique([documentId, pageNumber])
 }
 
-
 model DocumentChunk {
-  id                String   @id @default(uuid()) @db.Uuid
+  id                String               @id @default(uuid()) @db.Uuid
 
-  documentPageId    String   @db.Uuid
-  documentPage      DocumentPage @relation(fields: [documentPageId], references: [id], onDelete: Cascade)
+  documentPageId    String               @db.Uuid
+  documentPage      DocumentPage         @relation(fields: [documentPageId], references: [id], onDelete: Cascade)
 
   chunkIndex        Int
-  content           String   @db.Text
+  content           String               @db.Text
+  contentType       String               @default("NARRATIVE")
+  headingContext    String?              @db.Text
+  sourceCoordinates Json?
+  extractionMethod  String?
+  confidence        Float?
+  metadata          Json?
+  contentHash       String?
   tokenCount        Int?
   startChar         Int?
   endChar           Int?
@@ -150,9 +192,117 @@ model DocumentChunk {
 
   embeddingStatus   ChunkEmbeddingStatus @default(PENDING)
 
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
 
   @@unique([documentPageId, chunkIndex])
+}
+
+model ExtractedTable {
+  id               String              @id @default(uuid()) @db.Uuid
+  documentId       String              @db.Uuid
+  document         Document            @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  documentPageId   String              @db.Uuid
+  documentPage     DocumentPage        @relation(fields: [documentPageId], references: [id], onDelete: Cascade)
+  tableKey         String
+  pageNumber       Int
+  numColumns       Int
+  headerLines      Json?
+  columnBoundaries Json?
+  noteColumnBand   Json?
+  tableYBounds     Json?
+  summary          Json?
+  reviewItems      Json?
+  extractionMethod String              @default("financial_table_pipeline")
+  rows             ExtractedTableRow[]
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  @@unique([documentPageId, tableKey])
+}
+
+model ExtractedTableRow {
+  id               String         @id @default(uuid()) @db.Uuid
+  tableId          String         @db.Uuid
+  table            ExtractedTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  rowNumber        Int
+  yCoord           Int
+  description      String         @db.Text
+  notes            Json?
+  cells            Json
+  unassignedTokens Json?
+  validationStatus String
+  validationIssues Json?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@unique([tableId, rowNumber])
+}
+
+model ExtractedChart {
+  id               String       @id @default(uuid()) @db.Uuid
+  documentId       String       @db.Uuid
+  document         Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  documentPageId   String       @db.Uuid
+  documentPage     DocumentPage @relation(fields: [documentPageId], references: [id], onDelete: Cascade)
+  chartKey         String
+  pageNumber       Int
+  title            String       @db.Text
+  bbox             Json
+  axisLabels       Json?
+  legendItems      Json?
+  dataLabels       Json?
+  rawText          String?      @db.Text
+  imagePath        String
+  extractionMethod String
+  confidence       Float?
+  needsReview      Boolean      @default(true)
+  reviewReason     String?      @db.Text
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@unique([documentPageId, chartKey])
+}
+
+model ExtractedImage {
+  id               String       @id @default(uuid()) @db.Uuid
+  documentId       String       @db.Uuid
+  document         Document     @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  documentPageId   String       @db.Uuid
+  documentPage     DocumentPage @relation(fields: [documentPageId], references: [id], onDelete: Cascade)
+  imageKey         String
+  pageNumber       Int
+  bbox             Json
+  format           String
+  width            Int
+  height           Int
+  sha256           String
+  storagePath      String
+  extractionMethod String
+  confidence       Float?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@unique([documentPageId, imageKey])
+}
+
+model ProcessingJob {
+  id             String              @id @default(uuid()) @db.Uuid
+  jobType        ProcessingJobType
+  idempotencyKey String              @unique
+  bullJobId      String?
+  status         ProcessingJobStatus @default(QUEUED)
+  attempts       Int                 @default(0)
+  error          String?             @db.Text
+  payload        Json?
+  result         Json?
+  emailId        String?             @db.Uuid
+  attachmentId   String?             @db.Uuid
+  documentId     String?             @db.Uuid
+  document       Document?           @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
 }
 

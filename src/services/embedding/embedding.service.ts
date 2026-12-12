@@ -1,5 +1,5 @@
 
-import ai from "../../config/gemini"
+import { getGeminiClient } from "../../config/gemini.js";
 
 const EMBEDDING_MODEL =
   process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-001";
@@ -15,6 +15,8 @@ export async function generateEmbedding(
   if (!text.trim()) {
     throw new Error("Text cannot be empty");
   }
+
+  const ai = getGeminiClient();
 
   const response = await ai.models.embedContent({
     model: EMBEDDING_MODEL,

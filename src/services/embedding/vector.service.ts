@@ -1,5 +1,5 @@
 
-import prisma from "../../config/database";
+import prisma from "../../config/database.js";
 
 const EMBEDDING_DIMENSIONS = 768;
 
