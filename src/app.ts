@@ -2,6 +2,7 @@
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
+import emailRoutes from "./routes/email.routes.js";
 import questionRoutes from "./routes/question.routes.js";
 import { errorMiddleware } from "./middlewares/error.middleware.js";
 const app = express();
@@ -17,6 +18,7 @@ app.use(
 
 app.use(express.json({ limit: "1mb" }));
 app.use("/api/questions", questionRoutes);
+app.use("/api/emails", emailRoutes);
 
 app.get("/api/health", (_req, res) => {
   res.status(200).json({
