@@ -1,6 +1,15 @@
+
 import type { GeneratedAnswer } from "./answer-generation.service.js";
 import type { BuiltContext } from "./context-builder.service.js";
 import ai from "../../config/gemini.js";
+import { ApiError } from "../../utils/api-error.js";
+
+const GENERATION_MODEL =
+  process.env.GEMINI_GENERATION_MODEL || "gemini-3.8-flash";
+
+const MAX_RETRY_ATTEMPTS = 3;
+
+const RETRYABLE_STATUS_CODES = [429, 500, 503, 504];
 
 export interface AnswerVerificationResult {
   isVerified: boolean;
@@ -10,6 +19,12 @@ export interface AnswerVerificationResult {
   verificationErrors: string[];
 }
 
+interface EvidenceEvaluation {
+  isSupported: boolean;
+  explanation: string;
+}
+
+// Validate whether generated citations belong to trusted context.
 export function validateCitations(
   generatedAnswer: GeneratedAnswer,
   context: BuiltContext
@@ -43,15 +58,61 @@ export function validateCitations(
   });
 }
 
+// Generate Gemini response with automatic retry.
+async function generateVerificationWithRetry(prompt: string) {
+  for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: GENERATION_MODEL,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+        },
+      });
 
-const GENERATION_MODEL =
-  process.env.GEMINI_GENERATION_MODEL || "gemini-3.8-flash";
+      return response;
+    } catch (error) {
+      const status =
+        typeof error === "object" &&
+        error !== null &&
+        "status" in error
+          ? Number(error.status)
+          : undefined;
 
-interface EvidenceEvaluation {
-  isSupported: boolean;
-  explanation: string;
+      const isRetryable = RETRYABLE_STATUS_CODES.includes(
+        status ?? 0
+      );
+
+      // Stop immediately for non-retryable errors.
+      if (!isRetryable) {
+        throw error;
+      }
+
+      // Convert exhausted retryable errors into API errors.
+      if (attempt === MAX_RETRY_ATTEMPTS) {
+        throw new ApiError(
+          status === 429 ? 429 : 503,
+          status === 429
+            ? "AI service rate limit exceeded. Please try again later."
+            : "AI service is temporarily unavailable. Please try again later."
+        );
+      }
+
+      // Exponential backoff: 1 second, then 2 seconds.
+      const delay = 1000 * Math.pow(2, attempt - 1);
+
+      console.log(
+        `Gemini verification error ${status}. Attempt ${attempt}/${MAX_RETRY_ATTEMPTS}. Retrying in ${delay}ms...`
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+
+  throw new Error("Gemini verification failed after retries");
 }
 
+// Verify generated answer against document evidence.
 export async function verifyAnswerEvidence(
   query: string,
   generatedAnswer: GeneratedAnswer,
@@ -105,13 +166,8 @@ Return ONLY valid JSON in this format:
 }
 `;
 
-  const response = await ai.models.generateContent({
-    model: GENERATION_MODEL,
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-    },
-  });
+  // Generate verification response with automatic retry.
+  const response = await generateVerificationWithRetry(prompt);
 
   const responseText = response.text?.trim();
 
@@ -137,6 +193,8 @@ Return ONLY valid JSON in this format:
 
   return parsedResponse;
 }
+
+// Combine citation validation and evidence verification.
 export async function verifyAnswer(
   query: string,
   generatedAnswer: GeneratedAnswer,
@@ -144,7 +202,7 @@ export async function verifyAnswer(
 ): Promise<AnswerVerificationResult> {
   const verificationErrors: string[] = [];
 
-  // 1. Validate citations
+  // 1. Validate citations.
   const isCitationValid = validateCitations(
     generatedAnswer,
     context
@@ -156,7 +214,7 @@ export async function verifyAnswer(
     );
   }
 
-  // 2. Verify answer against document evidence
+  // 2. Verify answer against document evidence.
   const evidenceResult = await verifyAnswerEvidence(
     query,
     generatedAnswer,
@@ -164,16 +222,14 @@ export async function verifyAnswer(
   );
 
   if (!evidenceResult.isSupported) {
-    verificationErrors.push(
-      evidenceResult.explanation
-    );
+    verificationErrors.push(evidenceResult.explanation);
   }
 
-  // 3. Determine final verification status
+  // 3. Determine final verification status.
   const isVerified =
     isCitationValid && evidenceResult.isSupported;
 
-  // 4. Return combined verification result
+  // 4. Return combined verification result.
   return {
     isVerified,
     isCitationValid,

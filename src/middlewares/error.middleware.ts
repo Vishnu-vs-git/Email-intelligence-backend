@@ -1,5 +1,5 @@
-
 import type { Request, Response, NextFunction } from "express";
+import { ApiError } from "../utils/api-error.js";
 
 export function errorMiddleware(
   error: unknown,
@@ -9,24 +9,16 @@ export function errorMiddleware(
 ): void {
   console.error("API Error:", error);
 
-  const statusCode =
-    typeof error === "object" &&
-    error !== null &&
-    "statusCode" in error &&
-    typeof error.statusCode === "number"
-      ? error.statusCode
-      : 500;
+  if (error instanceof ApiError) {
+    res.status(error.statusCode).json({
+      success: false,
+      message: error.message,
+    });
+    return;
+  }
 
-  const message =
-    error instanceof Error
-      ? error.message
-      : "Internal server error";
-
-  res.status(statusCode).json({
+  res.status(500).json({
     success: false,
-    message:
-      statusCode === 500
-        ? "Internal server error"
-        : message,
+    message: "Internal server error",
   });
 }

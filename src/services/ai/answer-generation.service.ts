@@ -1,6 +1,7 @@
 
 import ai from "../../config/gemini.js";
 import type { BuiltContext } from "./context-builder.service.js";
+import { ApiError } from "../../utils/api-error.js";
 
 const GENERATION_MODEL =
   process.env.GEMINI_GENERATION_MODEL || "gemini-3.8-flash";
@@ -37,8 +38,18 @@ async function generateWithRetry(prompt: string) {
       );
 
       // Stop immediately for non-retryable errors.
-      if (!isRetryable || attempt === MAX_RETRY_ATTEMPTS) {
+      if (!isRetryable) {
         throw error;
+      }
+
+      // Convert exhausted retryable errors into API errors.
+      if (attempt === MAX_RETRY_ATTEMPTS) {
+        throw new ApiError(
+          status === 429 ? 429 : 503,
+          status === 429
+            ? "AI service rate limit exceeded. Please try again later."
+            : "AI service is temporarily unavailable. Please try again later."
+        );
       }
 
       // Exponential backoff: 1 second, then 2 seconds.
@@ -117,4 +128,3 @@ Return only the answer text.
     sources: context.sources,
   };
 }
-
