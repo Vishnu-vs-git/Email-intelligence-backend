@@ -1,9 +1,11 @@
 
 import { unlink } from "node:fs/promises";
+
 import prisma from "../../config/database.js";
 import { ApiError } from "../../utils/api-error.js";
 import { validateEmlFile } from "../../utils/eml-validator.js";
 import { storeEmlInQuarantine } from "../storage/quarantine.service.js";
+import { scanFileWithClamAV } from "../security/clamav.service.js";
 
 interface EmlUploadInput {
   originalname: string;
@@ -21,7 +23,7 @@ export interface EmlUploadResult {
 export async function uploadEmlFile(
   file: EmlUploadInput
 ): Promise<EmlUploadResult> {
-  // 1. Validate the uploaded EML file.
+  // 1. Validate the EML file.
   validateEmlFile(file);
 
   // 2. Store the file in quarantine.
@@ -30,8 +32,10 @@ export async function uploadEmlFile(
     originalName: file.originalname,
   });
 
+  let emailId: string | undefined;
+
   try {
-    // 3. Save email metadata in PostgreSQL.
+    // 3. Create the email record with PENDING scan status.
     const email = await prisma.email.create({
       data: {
         originalName: file.originalname,
@@ -39,10 +43,56 @@ export async function uploadEmlFile(
         fileHash: quarantineResult.fileHash,
         to: [],
         status: "UPLOADED",
+        scanStatus: "PENDING",
       },
     });
 
-    // 4. Return the public upload result.
+    emailId = email.id;
+
+    // 4. Mark the email as currently scanning.
+    await prisma.email.update({
+      where: { id: email.id },
+      data: {
+        scanStatus: "SCANNING",
+      },
+    });
+
+    // 5. Scan the EML file using ClamAV.
+    const scanResult = await scanFileWithClamAV(
+      quarantineResult.storagePath
+    );
+
+    // 6. Save the scan result in PostgreSQL.
+    await prisma.email.update({
+      where: { id: email.id },
+      data: {
+        scanStatus: scanResult.status,
+        scanResult: JSON.stringify({
+          stage: "CLAMAV_SCAN",
+          status: scanResult.status,
+          message: scanResult.message,
+        }),
+        scannedAt: new Date(),
+      },
+    });
+
+    // 7. Reject infected files.
+    if (scanResult.status === "INFECTED") {
+      throw new ApiError(
+        422,
+        "The uploaded EML file contains malware."
+      );
+    }
+
+    // 8. Reject scanning errors.
+    if (scanResult.status === "ERROR") {
+      throw new ApiError(
+        503,
+        scanResult.message
+      );
+    }
+
+    // 9. Return success only when the scan is CLEAN.
     return {
       id: email.id,
       originalName: email.originalName,
@@ -50,21 +100,30 @@ export async function uploadEmlFile(
       status: "UPLOADED",
     };
   } catch (error) {
-    // 5. Remove the quarantined file if database persistence fails.
-    try {
-      await unlink(quarantineResult.storagePath);
-    } catch (cleanupError) {
-      console.error("Failed to remove orphaned quarantine file:", cleanupError);
+    // 10. Clean up only when no database record was created.
+    // Keep the file if a record exists so scanning can be retried.
+    if (!emailId) {
+      try {
+        await unlink(quarantineResult.storagePath);
+      } catch (cleanupError) {
+        console.error(
+          "Failed to remove orphaned EML file:",
+          cleanupError
+        );
+      }
     }
 
-    // 6. Handle duplicate EML uploads.
+    // 11. Handle duplicate EML uploads.
     if (
       typeof error === "object" &&
       error !== null &&
       "code" in error &&
       error.code === "P2002"
     ) {
-      throw new ApiError(409, "This EML file has already been uploaded.");
+      throw new ApiError(
+        409,
+        "This EML file has already been uploaded."
+      );
     }
 
     throw error;

@@ -1,0 +1,231 @@
+
+CONFIDENCE_THRESHOLD = 85.0
+
+
+# --------------------------------------------------
+# VALIDATE RECONSTRUCTED TABLE
+# --------------------------------------------------
+
+def validate_table(logical_rows):
+
+    validation_results = []
+
+    for index, row in enumerate(logical_rows, start=1):
+
+        issues = []
+
+        tesseract_values = 0
+        opencv_values = 0
+        note_count = 0
+
+        # 1. Validate description.
+        if not row["description"].strip():
+            issues.append("Missing row description")
+
+        # 2. Validate note references.
+        notes = row.get("note", [])
+
+        for note in notes:
+
+            note_text = str(note.get("text", "")).strip()
+
+            if not note_text:
+                issues.append("Empty note reference")
+                continue
+
+            note_count += 1
+
+            # Accept numeric references and SoCTE.
+            if not (
+                note_text.isdigit()
+                or note_text.upper() == "SOCTE"
+            ):
+                issues.append(
+                    f"Unexpected note reference: {note_text}"
+                )
+
+        # 3. Validate financial values.
+        all_values = []
+
+        for column_number, values in row["columns"].items():
+
+            for value in values:
+
+                all_values.append(value)
+
+                source = value.get("source", "tesseract")
+
+                # Validate Tesseract OCR confidence.
+                if source == "tesseract":
+
+                    tesseract_values += 1
+
+                    confidence = value.get("confidence")
+
+                    if confidence is None:
+
+                        issues.append(
+                            f"Missing OCR confidence in Column "
+                            f"{column_number}: {value['text']}"
+                        )
+
+                    elif confidence < CONFIDENCE_THRESHOLD:
+
+                        issues.append(
+                            f"Low OCR confidence in Column "
+                            f"{column_number}: {value['text']} "
+                            f"({confidence})"
+                        )
+
+                # Validate OpenCV-detected marks separately.
+                elif source == "opencv":
+
+                    opencv_values += 1
+
+                    if value["text"] != "—":
+
+                        issues.append(
+                            f"Unexpected OpenCV symbol in Column "
+                            f"{column_number}: {value['text']}"
+                        )
+
+                else:
+
+                    issues.append(
+                        f"Unknown detection source in Column "
+                        f"{column_number}: {source}"
+                    )
+
+        # 4. Check whether all financial columns are blank.
+        if not all_values:
+
+            issues.append("No financial values detected")
+
+        # 5. Check unassigned numbers.
+        if row["unassigned_numbers"]:
+
+            unassigned_values = ", ".join(
+                item["text"]
+                for item in row["unassigned_numbers"]
+            )
+
+            issues.append(
+                "Unassigned numbers require review: "
+                + unassigned_values
+            )
+
+        # 6. Check ambiguous descriptions.
+        if row.get("ambiguous_descriptions"):
+
+            issues.append(
+                "Ambiguous descriptions require review: "
+                + ", ".join(row["ambiguous_descriptions"])
+            )
+
+        # 7. Store validation result.
+        validation_results.append({
+
+            "row_number": index,
+
+            "description": row["description"],
+
+            "status": (
+                "REVIEW_REQUIRED"
+                if issues
+                else "PASSED"
+            ),
+
+            "issues": issues,
+
+            "statistics": {
+                "tesseract_values": tesseract_values,
+                "opencv_values": opencv_values,
+                "note_count": note_count
+            }
+
+        })
+
+    return validation_results
+
+
+# --------------------------------------------------
+# DISPLAY VALIDATION RESULTS
+# --------------------------------------------------
+
+def display_validation_results(results):
+
+    print("\nFINANCIAL TABLE VALIDATION")
+    print("=" * 90)
+
+    passed = 0
+    review_required = 0
+
+    total_tesseract = 0
+    total_opencv = 0
+    total_notes = 0
+
+    for result in results:
+
+        print(
+            f"\nRow {result['row_number']}: "
+            f"{result['description']}"
+        )
+
+        print(f"Status: {result['status']}")
+
+        statistics = result["statistics"]
+
+        print(
+            f"  Tesseract values: "
+            f"{statistics['tesseract_values']}"
+        )
+
+        print(
+            f"  OpenCV values: "
+            f"{statistics['opencv_values']}"
+        )
+
+        print(
+            f"  Note references: "
+            f"{statistics['note_count']}"
+        )
+
+        total_tesseract += statistics["tesseract_values"]
+        total_opencv += statistics["opencv_values"]
+        total_notes += statistics["note_count"]
+
+        if result["issues"]:
+
+            for issue in result["issues"]:
+                print(f"  - {issue}")
+
+            review_required += 1
+
+        else:
+
+            print("  No validation issues detected.")
+            passed += 1
+
+    # --------------------------------------------------
+    # VALIDATION SUMMARY
+    # --------------------------------------------------
+
+    print("\n" + "=" * 90)
+
+    print("VALIDATION SUMMARY")
+
+    print(f"Passed: {passed}")
+    print(f"Review required: {review_required}")
+    print(f"Total rows: {len(results)}")
+
+    print("\nDETECTION SOURCE SUMMARY")
+
+    print(f"Tesseract values: {total_tesseract}")
+    print(f"OpenCV values: {total_opencv}")
+
+    print(
+        f"Total financial values: "
+        f"{total_tesseract + total_opencv}"
+    )
+
+    print(f"Total note references: {total_notes}")

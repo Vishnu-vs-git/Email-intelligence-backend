@@ -19,7 +19,7 @@ const CLAMSCAN_PATH =
   process.env.CLAMSCAN_PATH ||
   "C:\\Program Files\\ClamAV\\clamscan.exe";
 
-const SCAN_TIMEOUT = 120_000; // 2 minutes
+const SCAN_TIMEOUT = 600_000; // 2 minutes
 const MAX_OUTPUT_SIZE = 64 * 1024; // 64 KB
 
 export function scanFileWithClamAV(
