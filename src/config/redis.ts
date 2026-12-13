@@ -2,10 +2,16 @@ import Redis, { type RedisOptions } from "ioredis";
 import { env } from "./env.js";
 
 export function getRedisConnectionOptions(): RedisOptions {
+  const forceIpv4 =
+    env.redisHost === "localhost" || env.redisHost === "127.0.0.1";
   return {
     host: env.redisHost,
     port: env.redisPort,
+    username: env.redisUsername,
     password: env.redisPassword,
+    db: env.redisDb,
+    ...(env.redisTls ? { tls: {} } : {}),
+    ...(forceIpv4 ? { family: 4 } : {}),
     maxRetriesPerRequest: null,
     enableReadyCheck: false,
   };
@@ -16,10 +22,9 @@ export function createRedisClient(): Redis {
 }
 
 export async function isRedisAvailable(timeoutMs: number = 1500): Promise<boolean> {
+  const base = getRedisConnectionOptions();
   const client = new Redis({
-    host: env.redisHost,
-    port: env.redisPort,
-    password: env.redisPassword,
+    ...base,
     maxRetriesPerRequest: 1,
     connectTimeout: timeoutMs,
     lazyConnect: true,

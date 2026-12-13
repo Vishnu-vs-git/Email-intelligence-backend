@@ -30,6 +30,7 @@ export function createDocumentBridgeWorker(): Worker {
   const worker = new Worker(QUEUE_NAMES.DOCUMENT, processDocumentJob, {
     connection: getRedisConnectionOptions(),
     concurrency: 1,
+    lockDuration: 180_000,
   });
   worker.on("failed", (job, err) => {
     console.error(`Document worker job ${job?.id} failed:`, err.message);

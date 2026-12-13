@@ -5,7 +5,9 @@ import { env } from "../../config/env.js";
 import { resolveSafePath, STORAGE_PATHS } from "../../config/storage.js";
 import type { PythonExtractionOutput } from "../../repositories/document.repository.js";
 
-const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
+const DEFAULT_TIMEOUT_MS = Number(
+  process.env.PYTHON_EXTRACTION_TIMEOUT_MS || 45 * 60 * 1000
+); // 45 minutes for large multi-hundred-page PDFs
 const MAX_BUFFER_CHARS = 128 * 1024;
 
 export interface RunPythonDocumentOptions {
@@ -65,6 +67,12 @@ export async function runPythonDocumentExtraction(
       shell: false,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        OPENBLAS_NUM_THREADS: "1",
+        OMP_NUM_THREADS: "1",
+        MKL_NUM_THREADS: "1",
+      },
     });
 
     const timer = setTimeout(() => {

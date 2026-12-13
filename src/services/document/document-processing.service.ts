@@ -34,7 +34,8 @@ export async function generatePendingEmbeddingsForDocument(
   let generated = 0;
   let failed = 0;
 
-  for (const chunk of pendingChunks) {
+  for (let i = 0; i < pendingChunks.length; i++) {
+    const chunk = pendingChunks[i];
     try {
       await prisma.documentChunk.update({
         where: { id: chunk.id },
@@ -43,6 +44,10 @@ export async function generatePendingEmbeddingsForDocument(
       const vector = await generateEmbedding(chunk.content, "RETRIEVAL_DOCUMENT");
       await storeEmbedding(chunk.id, vector);
       generated += 1;
+      // Stay safely under Free Tier 100 RPM embedding quota during multi-chunk batches.
+      if (pendingChunks.length > 5 && i < pendingChunks.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 650));
+      }
     } catch (error) {
       failed += 1;
       console.error(`Failed embedding chunk ${chunk.id}:`, error);
