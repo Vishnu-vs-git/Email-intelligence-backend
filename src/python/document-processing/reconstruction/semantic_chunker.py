@@ -19,19 +19,28 @@ def _format_table_row_line(
     row: dict[str, Any],
     num_columns: int,
     column_labels: list[str] | None = None,
+    *,
+    table_type: str = "financial",
 ) -> str:
     notes = [str(n.get("text")) for n in row.get("notes", []) if n.get("text")]
     note_str = f" [Note: {', '.join(notes)}]" if notes else ""
     col_vals: list[str] = []
     for c_idx in range(1, num_columns + 1):
         cell = row["cells"].get(str(c_idx), {})
-        val_text = cell.get("text") if cell.get("text") is not None else "[MISSING]"
+        if cell.get("text") is not None:
+            val_text = cell.get("text")
+        elif cell.get("status") == "EMPTY":
+            val_text = "[EMPTY]"
+        else:
+            val_text = "[MISSING]"
         label = (
             column_labels[c_idx - 1]
             if column_labels and c_idx - 1 < len(column_labels)
             else f"Col{c_idx}"
         )
         col_vals.append(f"{label}={val_text}")
+    if table_type == "non_financial":
+        return f"- {note_str.strip() + ': ' if note_str else ''}" + " | ".join(col_vals)
     desc = row.get("description") or f"(Row {row.get('row_number')})"
     return f"- {desc}{note_str}: " + " | ".join(col_vals)
 
@@ -149,11 +158,16 @@ def chunk_reconstructed_document(
 
         _flush_narrative()
 
-        # 2. Financial table chunks keeping headers + rows + units + notes together.
+        # 2. Financial & general table chunks keeping headers + rows + units + notes together.
         for table in page.get("tables", []):
             rows = table.get("rows", [])
             if not rows:
                 continue
+            table_type = str(
+                table.get("table_type")
+                or (table.get("summary") or {}).get("table_type")
+                or "financial"
+            )
             num_cols = int(table.get("num_columns", 4))
             column_labels = list(table.get("column_labels") or [])
             header_lines = [h for h in table.get("header_lines", []) if h.strip()]
@@ -168,25 +182,36 @@ def chunk_reconstructed_document(
             elif active_h1 or active_h2:
                 table_title = f"{active_h1} > {active_h2}".strip(" >")
             else:
-                table_title = f"Financial Table (Page {page_num})"
+                table_title = (
+                    f"Table (Page {page_num})"
+                    if table_type == "non_financial"
+                    else f"Financial Table (Page {page_num})"
+                )
             col_summary = (
                 " | ".join(f"Col{i + 1}: {lbl}" for i, lbl in enumerate(column_labels))
                 if column_labels
                 else ""
             )
+            tag_prefix = "Table" if table_type == "non_financial" else "Financial Table"
+            col_count_label = "Columns" if table_type == "non_financial" else "Financial columns"
             header_block = "\n".join(
                 [
-                    f"[Financial Table | Page {page_num} | {table_title}]",
+                    f"[{tag_prefix} | Page {page_num} | {table_title}]",
                     *( [f"Headers: {' / '.join(header_lines)}"] if header_lines else [] ),
                     *( [f"Column Mapping: {col_summary}"] if col_summary else [] ),
-                    f"Financial columns: {num_cols}",
+                    f"{col_count_label}: {num_cols}",
                 ]
             )
 
             for start_idx in range(0, len(rows), max_table_rows_per_chunk):
                 row_slice = rows[start_idx : start_idx + max_table_rows_per_chunk]
                 row_lines = [
-                    _format_table_row_line(r, num_cols, column_labels)
+                    _format_table_row_line(
+                        r,
+                        num_cols,
+                        column_labels,
+                        table_type=table_type,
+                    )
                     for r in row_slice
                 ]
                 content = f"{header_block}\nRows {row_slice[0]['row_number']}..{row_slice[-1]['row_number']}:\n" + "\n".join(row_lines)
@@ -221,7 +246,9 @@ def chunk_reconstructed_document(
                         "content_hash": _sha256_text(content),
                         "metadata": {
                             "file_name": file_name,
+                            "document_id": doc_id,
                             "table_id": table.get("table_id"),
+                            "table_type": table_type,
                             "num_columns": num_cols,
                             "row_range": [row_slice[0]["row_number"], row_slice[-1]["row_number"]],
                             "note_count": sum(len(r.get("notes", [])) for r in row_slice),

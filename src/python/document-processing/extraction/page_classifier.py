@@ -245,7 +245,7 @@ def _detect_non_financial_table_signal(
         len(strong_col_anchors) >= 2
         and (
             (has_rules and len(multi_cell_rows) >= 3)
-            or (len(multi_cell_rows) >= 5 and avg_words_per_cell <= 3.2)
+            or (len(multi_cell_rows) >= 4 and avg_words_per_cell <= 3.0)
         )
     )
     conf = 0.0
@@ -302,6 +302,27 @@ def classify_page(
         tokens, pixel_w, pixel_h, chart_bboxes
     )
 
+    # Exclude decorative/chart boxes, but do NOT blind classification to full-page scans or OCR regions.
+    page_area = max(1.0, pixel_w * pixel_h)
+    raster_info_by_box = {
+        tuple(round(float(v), 1) for v in r["bbox"]): r
+        for r in (inspection.get("raster_regions") or [])
+        if r.get("bbox")
+    }
+    is_scanned_mode = content_mode == "scanned"
+    non_text_image_bboxes = []
+    for box in image_bboxes:
+        key = tuple(round(float(v), 1) for v in box)
+        reg = raster_info_by_box.get(key)
+        is_scan_canvas = bool(is_scanned_mode and reg and float(reg.get("area_ratio", 0.0)) >= 0.20)
+        is_ocr_target = bool(
+            is_scan_canvas
+            or (reg and reg.get("overlaps_digital_text"))
+            or (requires_partial_ocr and reg and not reg.get("overlaps_digital_text") and float(reg.get("area_ratio", 0.0)) >= 0.08)
+        )
+        if not is_ocr_target:
+            non_text_image_bboxes.append(box)
+
     if has_table:
         has_non_financial_table = False
         non_fin_table_conf = 0.0
@@ -313,7 +334,7 @@ def classify_page(
                 tokens=tokens,
                 image_width=pixel_w,
                 image_height=pixel_h,
-                excluded_bboxes=chart_bboxes + image_bboxes,
+                excluded_bboxes=chart_bboxes + non_text_image_bboxes,
             )
         )
 
@@ -327,7 +348,7 @@ def classify_page(
         and not _rect_contains(
             (float(tok["left"]) + float(tok["right"])) / 2.0,
             (float(tok["top"]) + float(tok["bottom"])) / 2.0,
-            chart_bboxes + image_bboxes,
+            chart_bboxes + non_text_image_bboxes,
         )
     ]
     alpha_words = [

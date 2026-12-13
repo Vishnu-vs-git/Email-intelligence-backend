@@ -1,5 +1,6 @@
 
 import re
+from typing import Any, Sequence
 
 CONFIDENCE_THRESHOLD = 85.0
 
@@ -289,3 +290,85 @@ def display_validation_results(results):
     )
 
     print(f"Total note references: {total_notes}")
+
+
+def validate_general_table(
+    *,
+    num_columns: int,
+    rows: Sequence[dict[str, Any]] | list[dict[str, Any]],
+    column_labels: Sequence[str] | list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate structure and cell integrity for digital or non-financial tables.
+
+    Preserves legitimate empty cells without error while rejecting empty/malformed grids.
+    Never modifies numerical values.
+    """
+    issues: list[str] = []
+    if num_columns < 2:
+        issues.append(f"Table has fewer than 2 columns ({num_columns})")
+    if not rows:
+        issues.append("Table contains no data rows")
+
+    non_empty_cells = 0
+    empty_cells = 0
+    ragged_rows = 0
+    row_validations: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(rows, start=1):
+        row_issues: list[str] = []
+        cells = row.get("cells") or {}
+        if len(cells) != num_columns:
+            ragged_rows += 1
+            row_issues.append(
+                f"Expected {num_columns} columns, found {len(cells)}"
+            )
+
+        row_non_empty = 0
+        for col_idx in range(1, num_columns + 1):
+            cell = cells.get(str(col_idx)) or cells.get(col_idx) or {}
+            txt = cell.get("text")
+            if txt is not None and str(txt).strip():
+                row_non_empty += 1
+                non_empty_cells += 1
+            else:
+                empty_cells += 1
+
+        desc = str(row.get("description") or "").strip()
+        if row_non_empty == 0 and not desc:
+            row_issues.append("Row contains no extractable text or values")
+
+        row_validations.append(
+            {
+                "row_number": idx,
+                "status": "REVIEW_REQUIRED" if row_issues else "PASSED",
+                "issues": row_issues,
+            }
+        )
+
+    if rows and non_empty_cells == 0:
+        issues.append("All table body cells are empty")
+    if ragged_rows > 0:
+        issues.append(f"{ragged_rows} row(s) have inconsistent column counts")
+
+    has_meaningful_labels = bool(
+        column_labels
+        and any(str(lbl).strip() and not str(lbl).strip().startswith("Col") for lbl in column_labels)
+    )
+    if not has_meaningful_labels and len(rows) < 2 and non_empty_cells <= 2:
+        issues.append("Malformed table without headers or sufficient rows")
+
+    is_empty_or_malformed = bool(
+        num_columns < 2
+        or not rows
+        or non_empty_cells == 0
+    )
+
+    return {
+        "is_valid": len(issues) == 0,
+        "is_empty_or_malformed": is_empty_or_malformed,
+        "issues": issues,
+        "non_empty_cells": non_empty_cells,
+        "empty_cells": empty_cells,
+        "ragged_rows": ragged_rows,
+        "row_validations": row_validations,
+    }

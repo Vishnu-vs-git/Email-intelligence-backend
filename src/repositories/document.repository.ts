@@ -468,8 +468,10 @@ export async function persistDocumentExtraction(
     });
     savedPages += 1;
 
-    // Persist financial tables + logical rows idempotently.
+    // Persist financial and general tables + logical rows idempotently.
+    const persistedTableKeys: string[] = [];
     for (const table of page.tables ?? []) {
+      persistedTableKeys.push(table.table_id);
       const tableRecord = await prisma.extractedTable.upsert({
         where: {
           documentPageId_tableKey: {
@@ -511,6 +513,7 @@ export async function persistDocumentExtraction(
             : undefined,
           summary: table.summary ? toJson(table.summary) : undefined,
           reviewItems: table.review_items ? toJson(table.review_items) : undefined,
+          extractionMethod: table.extraction_method || "financial_table_pipeline",
         },
       });
       savedTables += 1;
@@ -555,14 +558,27 @@ export async function persistDocumentExtraction(
           },
         });
       }
-      if (rowNumbers.length > 0) {
-        await prisma.extractedTableRow.deleteMany({
-          where: {
-            tableId: tableRecord.id,
-            rowNumber: { notIn: rowNumbers },
-          },
-        });
-      }
+      await prisma.extractedTableRow.deleteMany({
+        where:
+          rowNumbers.length > 0
+            ? { tableId: tableRecord.id, rowNumber: { notIn: rowNumbers } }
+            : { tableId: tableRecord.id },
+      });
+    }
+
+    // Remove stale table records on this page ONLY after current page extraction succeeded.
+    if (page.status === "COMPLETED") {
+      await prisma.extractedTable.deleteMany({
+        where:
+          persistedTableKeys.length > 0
+            ? {
+                documentPageId: pageRecord.id,
+                tableKey: { notIn: persistedTableKeys },
+              }
+            : {
+                documentPageId: pageRecord.id,
+              },
+      });
     }
 
     // Persist charts idempotently.

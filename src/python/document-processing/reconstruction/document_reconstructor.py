@@ -29,8 +29,13 @@ from extraction.narrative_extractor import (  # noqa: E402
     run_hybrid_region_ocr,
     run_ocr_psm3_detailed,
 )
-from extraction.page_classifier import classify_page  # noqa: E402
+from extraction.page_classifier import _detect_financial_table_signal, classify_page  # noqa: E402
 from extraction.pdf_inspector import RENDER_DPI, inspect_page  # noqa: E402
+from digital_table_extractor import (  # noqa: E402
+    extract_digital_tables,
+    extract_scanned_general_table,
+    rect_overlap_ratio,
+)
 from financial_table_pipeline import (  # noqa: E402
     FinancialTableResult,
     run_financial_table_pipeline,
@@ -82,6 +87,9 @@ def _serialize_financial_table(
     table_result: FinancialTableResult,
     page_number: int,
     num_headers_tokens: Sequence[dict[str, Any]],
+    *,
+    table_id: str | None = None,
+    document_id: str | None = None,
 ) -> dict[str, Any]:
     num_cols = len(table_result.column_boundaries) + 1
     top_y, bottom_y = (
@@ -190,9 +198,17 @@ def _serialize_financial_table(
         int(bottom_y),
     ]
 
+    summary = dict(table_result.summary)
+    summary.setdefault("table_type", "financial")
+    if document_id is not None:
+        summary["document_id"] = document_id
+    summary.setdefault("bbox", table_bbox)
+
     return {
-        "table_id": f"p{page_number}_table_1",
+        "table_id": table_id or f"p{page_number}_table_1",
         "page_number": page_number,
+        "document_id": document_id,
+        "table_type": "financial",
         "bbox": table_bbox,
         "num_columns": num_cols,
         "column_boundaries": list(table_result.column_boundaries),
@@ -207,9 +223,45 @@ def _serialize_financial_table(
         "rows": serialized_rows,
         "note_associations": table_result.note_associations,
         "review_items": table_result.review_items,
-        "summary": table_result.summary,
+        "summary": summary,
         "extraction_method": "financial_table_pipeline",
     }
+
+
+def _offset_serialized_table(
+    serialized_table: dict[str, Any],
+    offset_x: int,
+    offset_y: int,
+    *,
+    table_id: str,
+    extraction_method: str,
+) -> dict[str, Any]:
+    """Map crop-relative financial table coordinates back into full-page pixel coordinates."""
+    bx1, by1, bx2, by2 = serialized_table["bbox"]
+    ty1, ty2 = serialized_table["table_y_bounds"]
+    serialized_table["table_id"] = table_id
+    serialized_table["extraction_method"] = extraction_method
+    serialized_table["bbox"] = [bx1 + offset_x, by1 + offset_y, bx2 + offset_x, by2 + offset_y]
+    serialized_table["table_y_bounds"] = [ty1 + offset_y, ty2 + offset_y]
+    serialized_table["column_boundaries"] = [
+        round(float(b) + offset_x, 1) for b in serialized_table.get("column_boundaries", [])
+    ]
+    if serialized_table.get("note_column_band") is not None:
+        nb0, nb1 = serialized_table["note_column_band"]
+        serialized_table["note_column_band"] = [int(nb0) + offset_x, int(nb1) + offset_x]
+    for row in serialized_table.get("rows", []):
+        row["y"] = int(row["y"]) + offset_y
+    for assoc in serialized_table.get("note_associations", []):
+        if assoc.get("x") is not None:
+            assoc["x"] = int(assoc["x"]) + offset_x
+        if assoc.get("y") is not None:
+            assoc["y"] = int(assoc["y"]) + offset_y
+        if isinstance(assoc.get("bbox"), list) and len(assoc["bbox"]) == 4:
+            ax1, ay1, aw, ah = assoc["bbox"]
+            assoc["bbox"] = [ax1 + offset_x, ay1 + offset_y, aw, ah]
+    if isinstance(serialized_table.get("summary"), dict):
+        serialized_table["summary"]["bbox"] = serialized_table["bbox"]
+    return serialized_table
 
 
 def process_pdf_document(
@@ -392,7 +444,145 @@ def process_pdf_document(
                         if not is_ocr_target:
                             excluded_bboxes.append(ib)
 
-                if "FINANCIAL_TABLE" in classification["labels"]:
+                # 6. Extract digital, financial, non-financial, and hybrid tables with unique page IDs.
+                labels = set(classification["labels"])
+                digital_hints = (inspection.get("table_structure_hints") or {}).get(
+                    "digital_table_candidates"
+                ) or []
+                chart_exclusions = [tuple(float(v) for v in c["bbox"]) for c in page_charts]
+
+                # 6a. Native digital tables (PyMuPDF find_tables) when digital text exists.
+                table_hints = inspection.get("table_structure_hints") or {}
+                raw_h_rules = int(table_hints.get("horizontal_rule_count", 0) or 0)
+                raw_v_rules = int(table_hints.get("vertical_rule_count", 0) or 0)
+                if inspection["has_extractable_text"] and (
+                    digital_hints
+                    or "FINANCIAL_TABLE" in labels
+                    or "NON_FINANCIAL_TABLE" in labels
+                ):
+                    digital_tables, dig_warnings = extract_digital_tables(
+                        page,
+                        page_num,
+                        dpi=dpi,
+                        document_id=document_id,
+                        excluded_bboxes=chart_exclusions,
+                        allow_text_strategy=bool("NON_FINANCIAL_TABLE" in labels),
+                        start_index=len(page_tables) + 1,
+                    )
+                    page_warnings.extend(dig_warnings)
+                    all_warnings.extend(dig_warnings)
+                    for tbl in digital_tables:
+                        page_tables.append(tbl)
+                        excluded_bboxes.append(tuple(float(v) for v in tbl["bbox"]))
+                elif (
+                    inspection["has_extractable_text"]
+                    and raw_h_rules >= 3
+                    and raw_v_rules >= 3
+                    and not digital_hints
+                ):
+                    msg = f"Skipped empty or header-only ruled table grid on page {page_num}."
+                    page_warnings.append(msg)
+                    all_warnings.append(msg)
+
+                # 6b. Hybrid-page scanned image regions containing financial or general tables.
+                if inspection.get("requires_partial_ocr") and page_image is not None:
+                    img_w, img_h = float(page_image.width), float(page_image.height)
+                    existing_table_boxes = [t["bbox"] for t in page_tables]
+                    for reg_idx, reg_box in enumerate(inspection.get("ocr_regions") or []):
+                        if any(rect_overlap_ratio(reg_box, tb) >= 0.35 for tb in existing_table_boxes):
+                            continue
+                        reg_tokens = [
+                            w
+                            for w in hybrid_region_words
+                            if w.get("ocr_region_index") == reg_idx
+                        ]
+                        if len(reg_tokens) < 4:
+                            continue
+                        cw = max(1.0, float(reg_box[2]) - float(reg_box[0]))
+                        ch = max(1.0, float(reg_box[3]) - float(reg_box[1]))
+                        rel_tokens = [
+                            {
+                                **w,
+                                "left": float(w["left"]) - float(reg_box[0]),
+                                "right": float(w["right"]) - float(reg_box[0]),
+                                "top": float(w["top"]) - float(reg_box[1]),
+                                "bottom": float(w["bottom"]) - float(reg_box[1]),
+                            }
+                            for w in reg_tokens
+                        ]
+                        is_reg_fin, _, _ = _detect_financial_table_signal(
+                            # Expand vertical band on region crop so top/bottom headers aren't clipped.
+                            [
+                                {**rt, "top": rt["top"] + ch * 0.10, "bottom": rt["bottom"] + ch * 0.10}
+                                for rt in rel_tokens
+                            ],
+                            cw,
+                            ch * 1.25,
+                            [],
+                        )
+                        if is_reg_fin:
+                            rx1 = max(0, int(reg_box[0]) - 8)
+                            ry1 = max(0, int(reg_box[1]) - 8)
+                            rx2 = min(page_image.width, int(round(reg_box[2])) + 8)
+                            ry2 = min(page_image.height, int(round(reg_box[3])) + 8)
+                            crop_img = page_image.crop((rx1, ry1, rx2, ry2))
+                            crop_path = renders_dir / f"page_{page_num:03d}_reg_{reg_idx:02d}.png"
+                            crop_img.save(str(crop_path), format="PNG")
+                            try:
+                                crop_res = run_financial_table_pipeline(
+                                    crop_path,
+                                    precomputed_image=crop_img,
+                                )
+                                ser = _serialize_financial_table(
+                                    crop_res,
+                                    page_num,
+                                    rel_tokens,
+                                    table_id=f"p{page_num}_table_{len(page_tables) + 1}",
+                                    document_id=document_id,
+                                )
+                                _offset_serialized_table(
+                                    ser,
+                                    rx1,
+                                    ry1,
+                                    table_id=f"p{page_num}_table_{len(page_tables) + 1}",
+                                    extraction_method="hybrid_region_financial_table_pipeline",
+                                )
+                                if ser["rows"]:
+                                    page_tables.append(ser)
+                                    excluded_bboxes.append(tuple(float(v) for v in ser["bbox"]))
+                                    existing_table_boxes.append(ser["bbox"])
+                            except Exception as hybrid_tbl_exc:
+                                msg = f"Hybrid region financial table extraction failed on page {page_num}: {hybrid_tbl_exc}"
+                                page_warnings.append(msg)
+                                all_warnings.append(msg)
+                            finally:
+                                if crop_path.exists() and not keep_rendered_pages:
+                                    try:
+                                        os.remove(crop_path)
+                                    except OSError:
+                                        pass
+                        else:
+                            gen_tbl, gen_warn = extract_scanned_general_table(
+                                reg_tokens,
+                                page_num,
+                                image_width=img_w,
+                                image_height=img_h,
+                                document_id=document_id,
+                                region_bbox=reg_box,
+                                start_index=len(page_tables) + 1,
+                                extraction_method="hybrid_region_general_table",
+                            )
+                            page_warnings.extend(gen_warn)
+                            all_warnings.extend(gen_warn)
+                            if gen_tbl is not None:
+                                page_tables.append(gen_tbl)
+                                excluded_bboxes.append(tuple(float(v) for v in gen_tbl["bbox"]))
+                                existing_table_boxes.append(gen_tbl["bbox"])
+
+                # 6c. Scanned financial tables or borderless digital financial tables without find_tables match.
+                if "FINANCIAL_TABLE" in labels and not any(
+                    t.get("table_type") == "financial" for t in page_tables
+                ):
                     if rendered_path is None:
                         page_image = render_page_image(page, dpi=dpi)
                         rendered_path = renders_dir / f"page_{page_num:03d}_300dpi.png"
@@ -406,7 +596,11 @@ def process_pdf_document(
                             precomputed_image=page_image,
                         )
                         serialized_table = _serialize_financial_table(
-                            table_res, page_num, layout_tokens
+                            table_res,
+                            page_num,
+                            layout_tokens,
+                            table_id=f"p{page_num}_table_{len(page_tables) + 1}",
+                            document_id=document_id,
                         )
                         page_tables.append(serialized_table)
                         excluded_bboxes.append(
@@ -416,6 +610,26 @@ def process_pdf_document(
                         msg = f"Financial table extraction failed on page {page_num}: {table_exc}"
                         page_warnings.append(msg)
                         all_warnings.append(msg)
+
+                # 6d. Scanned non-financial general tables.
+                if "NON_FINANCIAL_TABLE" in labels and not page_tables:
+                    img_w = float(page_image.width) if page_image is not None else float(inspection["pixel_width"])
+                    img_h = float(page_image.height) if page_image is not None else float(inspection["pixel_height"])
+                    gen_tbl, gen_warn = extract_scanned_general_table(
+                        layout_tokens,
+                        page_num,
+                        image_width=img_w,
+                        image_height=img_h,
+                        document_id=document_id,
+                        excluded_bboxes=excluded_bboxes,
+                        start_index=len(page_tables) + 1,
+                        extraction_method="ocr_general_table",
+                    )
+                    page_warnings.extend(gen_warn)
+                    all_warnings.extend(gen_warn)
+                    if gen_tbl is not None:
+                        page_tables.append(gen_tbl)
+                        excluded_bboxes.append(tuple(float(v) for v in gen_tbl["bbox"]))
 
                 # 7. Extract narrative text excluding tables, charts, and embedded images.
                 narrative = extract_narrative_content(
