@@ -4,7 +4,11 @@ import { rerankChunks } from "../retrieval/reranking.service.js";
 import { fallbackRerankChunks } from "../retrieval/fallback-reranking.service.js";
 import { buildContext, type ContextSource } from "./context-builder.service.js";
 import { generateAnswer } from "./answer-generation.service.js";
-import { verifyAnswer } from "./answer-verification.service.js";
+import {
+  verifyAnswer,
+  type NumericalGroundingBreakdown,
+} from "./answer-verification.service.js";
+import type { VerifiedCalculation } from "./financial-calculator.service.js";
 import { ApiError } from "../../utils/api-error.js";
 
 export interface QuestionAnsweringOptions {
@@ -21,6 +25,8 @@ export interface QuestionAnsweringResult {
   rerankingStrategy: "gemini" | "fallback";
   sources: ContextSource[];
   verificationErrors: string[];
+  verifiedCalculations: VerifiedCalculation[];
+  numericalGrounding: NumericalGroundingBreakdown;
 }
 
 export async function answerQuestion(
@@ -45,6 +51,12 @@ export async function answerQuestion(
       rerankingStrategy: "fallback",
       sources: [],
       verificationErrors: ["No relevant evidence found in indexed documents."],
+      verifiedCalculations: [],
+      numericalGrounding: {
+        directFigures: [],
+        derivedFigures: [],
+        ungroundedFigures: [],
+      },
     };
   }
 
@@ -87,5 +99,7 @@ export async function answerQuestion(
     rerankingStrategy,
     sources: verification.sources,
     verificationErrors: verification.verificationErrors,
+    verifiedCalculations: verification.verifiedCalculations,
+    numericalGrounding: verification.numericalGrounding,
   };
 }

@@ -3,7 +3,11 @@ import { upsertProcessingJob } from "../repositories/processing.repository.js";
 
 export interface SecurityScanJobData {
   attachmentId: string;
+  emailId?: string;
   autoApprovePdf?: boolean;
+  triggerDocumentExtraction?: boolean;
+  pages?: string;
+  skipEmbeddings?: boolean;
   idempotencyKey: string;
 }
 
@@ -25,6 +29,7 @@ export async function enqueueAttachmentSecurity(
     jobType: "ATTACHMENT_SECURITY",
     bullJobId: job.id,
     status: "QUEUED",
+    emailId: data.emailId,
     attachmentId: data.attachmentId,
     payload: data,
   });

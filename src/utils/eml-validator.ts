@@ -1,4 +1,3 @@
-
 import path from "node:path";
 
 interface UploadedFile {
@@ -12,6 +11,7 @@ const ALLOWED_EXTENSION = ".eml";
 const ALLOWED_MIME_TYPES = [
   "message/rfc822",
   "application/octet-stream",
+  "message/global",
 ];
 
 export function validateEmlFile(file: UploadedFile): void {
@@ -22,8 +22,9 @@ export function validateEmlFile(file: UploadedFile): void {
     throw new Error("Only .eml files are allowed");
   }
 
-  // 2. Validate MIME type.
-  if (!ALLOWED_MIME_TYPES.includes(file.mimetype)) {
+  // 2. Validate MIME type when declared (clients may upload .eml as text/plain or octet-stream).
+  const normalizedMime = file.mimetype.split(";")[0].trim().toLowerCase();
+  if (!ALLOWED_MIME_TYPES.includes(normalizedMime)) {
     throw new Error("Invalid EML file MIME type");
   }
 
@@ -32,13 +33,13 @@ export function validateEmlFile(file: UploadedFile): void {
     throw new Error("Uploaded file is empty");
   }
 
-  // 4. Check for basic email header structure.
-  const content = file.buffer.toString("utf8", 0, Math.min(file.buffer.length, 8192));
+  // 4. Check for RFC-5322 / MIME header structure (allows missing From or Subject).
+  const content = file.buffer.toString("utf8", 0, Math.min(file.buffer.length, 16384));
 
   const hasEmailHeaders =
-    /^From:.*$/im.test(content) ||
-    /^Subject:.*$/im.test(content) ||
-    /^MIME-Version:.*$/im.test(content);
+    /^(?:From|To|Cc|Bcc|Subject|Date|Message-ID|MIME-Version|Content-Type|Received):.*$/im.test(
+      content
+    );
 
   if (!hasEmailHeaders) {
     throw new Error("Uploaded file does not appear to contain email headers");

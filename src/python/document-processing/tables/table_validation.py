@@ -75,8 +75,8 @@ def validate_table(logical_rows):
 
                 source = value.get("source", "tesseract")
 
-                # Validate Tesseract OCR confidence (full-page and targeted cell crop).
-                if source in {"tesseract", "tesseract_cell_crop"}:
+                # Validate Tesseract OCR or native PyMuPDF confidence.
+                if source in {"tesseract", "tesseract_cell_crop", "pymupdf_native"}:
 
                     tesseract_values += 1
                     value_text = str(value.get("text", ""))

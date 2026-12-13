@@ -1,8 +1,9 @@
-"""Narrative text extraction supporting digital PyMuPDF text and OCR fallback."""
+"""Narrative text extraction supporting digital PyMuPDF, hybrid region OCR, and orientation recovery."""
 
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -11,10 +12,23 @@ import pytesseract
 from PIL import Image
 from pytesseract import Output
 
+DOC_PROC_DIR = Path(__file__).resolve().parent.parent
+if str(DOC_PROC_DIR) not in sys.path:
+    sys.path.insert(0, str(DOC_PROC_DIR))
+
+from ocr.preprocess_page import (  # noqa: E402
+    deskew_image,
+    estimate_skew_angle,
+    foreground_ink_ratio,
+    preprocess_for_ocr,
+)
+
 
 DEFAULT_TESSERACT_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
 RENDER_DPI = 300
 PDF_TO_PX = RENDER_DPI / 72.0
+SELECTIVE_PREPROCESS_CONF_THRESHOLD = 75.0
+MIN_OSD_CONFIDENCE = 2.0
 
 
 def _ensure_tesseract() -> None:
@@ -40,15 +54,99 @@ def _rect_intersects(
     return (inter_area / a_area) >= 0.35
 
 
-def _detect_osd_rotation(image: Image.Image) -> int:
-    """Detect clockwise orientation degrees needed (0, 90, 180, 270) when page text is sideways."""
+def pdf_rect_to_display_bbox(
+    bbox: Sequence[float],
+    page: pymupdf.Page,
+    scale: float,
+) -> tuple[float, float, float, float]:
+    """Convert unrotated PyMuPDF page coordinates into rotated display pixels."""
+    rect = pymupdf.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+    if int(page.rotation or 0) % 360 != 0:
+        rect = rect * page.rotation_matrix
+    return (
+        round(float(rect.x0) * scale, 1),
+        round(float(rect.y0) * scale, 1),
+        round(float(rect.x1) * scale, 1),
+        round(float(rect.y1) * scale, 1),
+    )
+
+
+def rotate_pixel_bbox(
+    bbox: Sequence[float],
+    clockwise_deg: int,
+    img_width: float,
+    img_height: float,
+) -> list[float]:
+    """Transform a pixel bounding box when its parent image rotates clockwise by 90/180/270."""
+    x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+    rot = clockwise_deg % 360
+    if rot == 90:
+        nx1, ny1, nx2, ny2 = img_height - y2, x1, img_height - y1, x2
+    elif rot == 180:
+        nx1, ny1, nx2, ny2 = img_width - x2, img_height - y2, img_width - x1, img_height - y1
+    elif rot == 270:
+        nx1, ny1, nx2, ny2 = y1, img_width - x2, y2, img_width - x1
+    else:
+        nx1, ny1, nx2, ny2 = x1, y1, x2, y2
+    return [
+        round(min(nx1, nx2), 1),
+        round(min(ny1, ny2), 1),
+        round(max(nx1, nx2), 1),
+        round(max(ny1, ny2), 1),
+    ]
+
+
+def _detect_osd_rotation(
+    image: Image.Image,
+    *,
+    min_confidence: float = MIN_OSD_CONFIDENCE,
+) -> tuple[int, float]:
+    """Detect clockwise degrees (0, 90, 180, 270) needed when scanned text is sideways/inverted."""
     _ensure_tesseract()
+    if foreground_ink_ratio(image) < 0.002:
+        return 0, 0.0
     try:
         osd = pytesseract.image_to_osd(image, output_type=Output.DICT)
         rotate = int(osd.get("rotate", 0) or 0)
-        return rotate if rotate in {90, 180, 270} else 0
+        conf = float(osd.get("orientation_conf", 0.0) or 0.0)
+        if rotate in {90, 180, 270} and conf >= min_confidence:
+            return rotate, conf
+        return 0, conf
     except Exception:
-        return 0
+        return 0, 0.0
+
+
+def normalize_page_orientation_and_skew(
+    image: Image.Image,
+    *,
+    allow_osd: bool = True,
+    allow_deskew: bool = True,
+    min_osd_confidence: float = MIN_OSD_CONFIDENCE,
+) -> tuple[Image.Image, int, float, dict[str, Any]]:
+    """Detect and normalize visual 90/180/270 orientation and small-angle skew on one image."""
+    working = image.convert("RGB")
+    applied_rotation = 0
+    osd_conf = 0.0
+
+    if allow_osd:
+        osd_rot, osd_conf = _detect_osd_rotation(working, min_confidence=min_osd_confidence)
+        if osd_rot in {90, 180, 270}:
+            working = working.rotate(-osd_rot, expand=True)
+            applied_rotation = osd_rot
+
+    skew_angle = 0.0
+    skew_meta: dict[str, Any] = {"reason": "skipped"}
+    if allow_deskew:
+        skew_angle, skew_meta = estimate_skew_angle(working)
+        if abs(skew_angle) >= 0.6:
+            working = deskew_image(working, skew_angle)
+
+    return working, applied_rotation, skew_angle, {
+        "osd_rotation": applied_rotation,
+        "osd_confidence": round(osd_conf, 2),
+        "skew_angle": skew_angle,
+        "skew_details": skew_meta,
+    }
 
 
 def render_page_image(page: pymupdf.Page, dpi: int = RENDER_DPI) -> Image.Image:
@@ -58,22 +156,10 @@ def render_page_image(page: pymupdf.Page, dpi: int = RENDER_DPI) -> Image.Image:
     return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
 
 
-def run_ocr_psm3(
-    image: Image.Image,
-    *,
-    auto_rotate: bool = False,
-) -> tuple[list[dict[str, Any]], float, int]:
-    """Run Tesseract PSM 3 layout-aware OCR returning raw word dicts and mean confidence."""
+def _run_tesseract_psm3_pass(image: Image.Image) -> tuple[list[dict[str, Any]], float]:
     _ensure_tesseract()
-    applied_rotation = 0
-    working_image = image
-    if auto_rotate:
-        applied_rotation = _detect_osd_rotation(image)
-        if applied_rotation in {90, 180, 270}:
-            working_image = image.rotate(-applied_rotation, expand=True)
-
     data = pytesseract.image_to_data(
-        working_image,
+        image,
         lang="eng",
         config="--psm 3",
         output_type=Output.DICT,
@@ -112,7 +198,182 @@ def run_ocr_psm3(
         )
 
     mean_conf = round(sum(confs) / len(confs), 2) if confs else 0.0
+    return words, mean_conf
+
+
+def _alpha_char_count(words: Sequence[dict[str, Any]]) -> int:
+    return sum(sum(1 for ch in str(w["text"]) if ch.isalnum()) for w in words)
+
+
+def run_ocr_psm3_detailed(
+    image: Image.Image,
+    *,
+    auto_rotate: bool = False,
+    auto_deskew: bool = False,
+    selective_preprocess: bool = True,
+) -> tuple[list[dict[str, Any]], float, int, dict[str, Any]]:
+    """Run layout-aware OCR with optional orientation/skew normalization and selective preprocessing."""
+    applied_rotation = 0
+    skew_angle = 0.0
+    working_image = image.convert("RGB")
+
+    if auto_rotate or auto_deskew:
+        working_image, applied_rotation, skew_angle, _ = normalize_page_orientation_and_skew(
+            working_image,
+            allow_osd=auto_rotate,
+            allow_deskew=auto_deskew,
+        )
+
+    raw_words, raw_conf = _run_tesseract_psm3_pass(working_image)
+    raw_alpha = _alpha_char_count(raw_words)
+
+    best_words = raw_words
+    best_conf = raw_conf
+    best_alpha = raw_alpha
+    selected_mode = "raw_rgb"
+
+    ink_ratio = foreground_ink_ratio(working_image)
+    needs_retry = selective_preprocess and ink_ratio >= 0.002 and (
+        raw_conf < SELECTIVE_PREPROCESS_CONF_THRESHOLD
+        or (len(raw_words) <= 4 and ink_ratio >= 0.005)
+    )
+
+    if needs_retry:
+        # Try fast median-denoised grayscale first; escalate only if text structure is present.
+        for idx, mode in enumerate(("grayscale_denoise", "clahe_adaptive")):
+            if idx > 0 and best_alpha < 8 and raw_alpha < 8:
+                break
+            prep_img = preprocess_for_ocr(working_image, mode=mode)
+            cand_words, cand_conf = _run_tesseract_psm3_pass(prep_img)
+            cand_alpha = _alpha_char_count(cand_words)
+
+            improved_conf = cand_conf > best_conf + 2.0 and cand_alpha >= max(1, int(best_alpha * 0.85))
+            improved_yield = len(best_words) <= 4 and cand_alpha > best_alpha and cand_conf >= 35.0
+            if improved_conf or improved_yield:
+                best_words = cand_words
+                best_conf = cand_conf
+                best_alpha = cand_alpha
+                selected_mode = mode
+            if best_conf >= 82.0 and best_alpha >= 10:
+                break
+
+    details = {
+        "preprocessing": selected_mode,
+        "raw_confidence": raw_conf,
+        "selected_confidence": best_conf,
+        "raw_word_count": len(raw_words),
+        "selected_word_count": len(best_words),
+        "skew_angle": skew_angle,
+    }
+    return best_words, best_conf, applied_rotation, details
+
+
+def run_ocr_psm3(
+    image: Image.Image,
+    *,
+    auto_rotate: bool = False,
+    auto_deskew: bool = False,
+    selective_preprocess: bool = True,
+) -> tuple[list[dict[str, Any]], float, int]:
+    """Run Tesseract PSM 3 layout-aware OCR returning raw word dicts, mean confidence, and rotation."""
+    words, mean_conf, applied_rotation, _details = run_ocr_psm3_detailed(
+        image,
+        auto_rotate=auto_rotate,
+        auto_deskew=auto_deskew,
+        selective_preprocess=selective_preprocess,
+    )
     return words, mean_conf, applied_rotation
+
+
+def run_hybrid_region_ocr(
+    page_image: Image.Image,
+    ocr_regions: Sequence[Sequence[float]],
+    native_tokens: Sequence[dict[str, Any]],
+    *,
+    selective_preprocess: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run targeted OCR exclusively on un-OCR'd raster regions of hybrid digital+scanned pages."""
+    region_words: list[dict[str, Any]] = []
+    region_summaries: list[dict[str, Any]] = []
+    img_w, img_h = page_image.size
+    margin = 8
+
+    for reg_idx, reg_box in enumerate(ocr_regions):
+        rx1, ry1, rx2, ry2 = (float(reg_box[0]), float(reg_box[1]), float(reg_box[2]), float(reg_box[3]))
+        cx1 = max(0, int(rx1) - margin)
+        cy1 = max(0, int(ry1) - margin)
+        cx2 = min(img_w, int(round(rx2)) + margin)
+        cy2 = min(img_h, int(round(ry2)) + margin)
+        if cx2 - cx1 < 24 or cy2 - cy1 < 24:
+            continue
+
+        crop = page_image.crop((cx1, cy1, cx2, cy2))
+        if foreground_ink_ratio(crop) < 0.0015:
+            continue
+
+        crop_words, conf, _rot, details = run_ocr_psm3_detailed(
+            crop,
+            auto_rotate=False,
+            auto_deskew=True,
+            selective_preprocess=selective_preprocess,
+        )
+
+        kept_for_region = 0
+        deduped = 0
+        for w in crop_words:
+            mapped_left = cx1 + int(w["left"])
+            mapped_top = cy1 + int(w["top"])
+            mapped_right = mapped_left + int(w["width"])
+            mapped_bottom = mapped_top + int(w["height"])
+            wb = (float(mapped_left), float(mapped_top), float(mapped_right), float(mapped_bottom))
+
+            # Avoid duplicating native digital text along region edges.
+            is_duplicate = any(
+                _rect_intersects(
+                    wb,
+                    (float(nt["left"]), float(nt["top"]), float(nt["right"]), float(nt["bottom"])),
+                    margin=2.0,
+                )
+                for nt in native_tokens
+            )
+            if is_duplicate:
+                deduped += 1
+                continue
+
+            kept_for_region += 1
+            region_words.append(
+                {
+                    "text": w["text"],
+                    "left": mapped_left,
+                    "top": mapped_top,
+                    "right": mapped_right,
+                    "bottom": mapped_bottom,
+                    "width": int(w["width"]),
+                    "height": int(w["height"]),
+                    "confidence": w["confidence"],
+                    # Offset block_num by region index so regions never merge lines accidentally.
+                    "block_num": (reg_idx + 1) * 1000 + int(w["block_num"]),
+                    "par_num": int(w["par_num"]),
+                    "line_num": int(w["line_num"]),
+                    "source": "hybrid_region_ocr",
+                    "ocr_region_index": reg_idx,
+                    "ocr_region_bbox": [round(rx1, 1), round(ry1, 1), round(rx2, 1), round(ry2, 1)],
+                }
+            )
+
+        region_summaries.append(
+            {
+                "region_index": reg_idx,
+                "bbox": [round(rx1, 1), round(ry1, 1), round(rx2, 1), round(ry2, 1)],
+                "confidence": conf,
+                "words_kept": kept_for_region,
+                "words_deduped": deduped,
+                "preprocessing": details["preprocessing"],
+                "skew_angle": details["skew_angle"],
+            }
+        )
+
+    return region_words, region_summaries
 
 
 def _classify_block_role(
@@ -130,11 +391,9 @@ def _classify_block_role(
         return "paragraph"
 
     _, y1, _, y2 = bbox
-    # Page footer band (bottom 8% of page): e.g. printed page numbers / running footer.
     if y1 >= page_height * 0.90 and len(clean) <= 90:
         return "footer"
 
-    # Top running section badge (top 6% right side, short label).
     if y2 <= page_height * 0.07 and len(clean) <= 45 and not clean.endswith("."):
         return "running_header"
 
@@ -142,7 +401,6 @@ def _classify_block_role(
         if len(clean) <= 280:
             return "list_item"
 
-    # Heading / subheading detection via scale ratio, boldness, or short title syntax.
     size_ratio = avg_height / max(1.0, median_height)
     word_count = len(clean.split())
     ends_with_sentence_punct = clean.endswith((".", "!", "?", ";"))
@@ -164,7 +422,6 @@ def _classify_block_role(
         and not re.search(r"\d{2,},\d{3}", clean)
         and (bbox[2] - bbox[0]) < page_width * 0.55
     ):
-        # Short standalone title lines without sentence punctuation (e.g. "Defence Spending").
         if "\n" not in clean and clean.count(",") == 0:
             return "subheading"
 
@@ -176,7 +433,7 @@ def _extract_pymupdf_blocks(
     scale: float,
     excluded_bboxes: Sequence[tuple[float, float, float, float]],
 ) -> tuple[list[dict[str, Any]], float]:
-    """Extract structured blocks directly from PyMuPDF digital text."""
+    """Extract structured blocks from PyMuPDF digital text preserving rotated coordinates and order."""
     raw = page.get_text("dict")
     blocks: list[dict[str, Any]] = []
     span_sizes: list[float] = []
@@ -184,13 +441,27 @@ def _extract_pymupdf_blocks(
     for blk in raw.get("blocks", []):
         if blk.get("type") != 0:
             continue
+        raw_lines = []
+        for line in blk.get("lines", []):
+            lbbox = line.get("bbox")
+            disp_lbbox = (
+                pdf_rect_to_display_bbox(lbbox, page, scale)
+                if lbbox
+                else (0.0, 0.0, 0.0, 0.0)
+            )
+            raw_lines.append((disp_lbbox[1], disp_lbbox[0], line))
+
         lines_text: list[str] = []
         blk_sizes: list[float] = []
         bold_chars = 0
         total_chars = 0
-        for line in blk.get("lines", []):
+        for _ly, _lx, line in sorted(raw_lines, key=lambda item: (round(item[0] / 8.0), item[1])):
             line_parts: list[str] = []
-            for span in line.get("spans", []):
+            spans = sorted(
+                line.get("spans", []),
+                key=lambda s: float((s.get("bbox") or [0])[0]),
+            )
+            for span in spans:
                 stext = span.get("text", "")
                 if stext.strip():
                     line_parts.append(stext)
@@ -205,13 +476,7 @@ def _extract_pymupdf_blocks(
                 lines_text.append(joined)
         if not lines_text:
             continue
-        x0, y0, x1, y1 = blk["bbox"]
-        bbox = (
-            round(x0 * scale, 1),
-            round(y0 * scale, 1),
-            round(x1 * scale, 1),
-            round(y1 * scale, 1),
-        )
+        bbox = pdf_rect_to_display_bbox(blk["bbox"], page, scale)
         if any(_rect_intersects(bbox, ex) for ex in excluded_bboxes):
             continue
         text = " ".join(lines_text)
@@ -224,9 +489,11 @@ def _extract_pymupdf_blocks(
                 "is_bold": (bold_chars / max(1, total_chars)) >= 0.6,
                 "confidence": 100.0,
                 "line_count": len(lines_text),
+                "extraction_method": "pymupdf",
             }
         )
 
+    blocks.sort(key=lambda b: (round(b["bbox"][1] / 16.0), b["bbox"][0]))
     median_h = sorted(span_sizes)[len(span_sizes) // 2] if span_sizes else 30.0
     return blocks, median_h
 
@@ -248,7 +515,6 @@ def _build_ocr_blocks(
     if not filtered_words:
         return [], 28.0
 
-    # Group into lines first so each line gets clean left-to-right text and height.
     lines_by_key: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
     for w in filtered_words:
         key = (w["block_num"], w["par_num"], w["line_num"])
@@ -258,7 +524,6 @@ def _build_ocr_blocks(
     lines_by_par: dict[tuple[int, int], list[dict[str, Any]]] = {}
     for (blk_num, par_num, _line_num), line_words in sorted(lines_by_key.items()):
         ordered_words = sorted(line_words, key=lambda item: item["left"])
-        # Filter isolated 1-char vertical/border noise with very low confidence.
         meaningful = [
             item
             for item in ordered_words
@@ -275,12 +540,17 @@ def _build_ocr_blocks(
         lh = float(heights[len(heights) // 2])
         line_heights.append(lh)
         lconf = sum(item["confidence"] for item in meaningful) / len(meaningful)
+        reg_idx = meaningful[0].get("ocr_region_index")
+        reg_bbox = meaningful[0].get("ocr_region_bbox")
         lines_by_par.setdefault((blk_num, par_num), []).append(
             {
                 "text": line_text,
                 "bbox": (x1, y1, x2, y2),
                 "height": lh,
                 "confidence": lconf,
+                "source": meaningful[0].get("source", "tesseract_psm3"),
+                "ocr_region_index": reg_idx,
+                "ocr_region_bbox": reg_bbox,
             }
         )
 
@@ -288,7 +558,6 @@ def _build_ocr_blocks(
 
     blocks: list[dict[str, Any]] = []
     for (_blk_num, _par_num), par_lines in lines_by_par.items():
-        # Split paragraph if internal vertical gap exceeds 1.8 * median line height (subheading vs body).
         sub_groups: list[list[dict[str, Any]]] = [[par_lines[0]]]
         for line in par_lines[1:]:
             prev_bottom = sub_groups[-1][-1]["bbox"][3]
@@ -315,21 +584,21 @@ def _build_ocr_blocks(
             by2 = max(item["bbox"][3] for item in grp)
             avg_h = sum(item["height"] for item in grp) / len(grp)
             avg_c = sum(item["confidence"] for item in grp) / len(grp)
-            blocks.append(
-                {
-                    "text": combined_text,
-                    "bbox": [float(bx1), float(by1), float(bx2), float(by2)],
-                    "avg_height": round(avg_h, 2),
-                    "is_bold": False,
-                    "confidence": round(avg_c, 2),
-                    "line_count": len(grp),
-                }
-            )
+            blk_entry: dict[str, Any] = {
+                "text": combined_text,
+                "bbox": [float(bx1), float(by1), float(bx2), float(by2)],
+                "avg_height": round(avg_h, 2),
+                "is_bold": False,
+                "confidence": round(avg_c, 2),
+                "line_count": len(grp),
+                "extraction_method": grp[0].get("source", "tesseract_psm3"),
+            }
+            if grp[0].get("ocr_region_index") is not None:
+                blk_entry["source_region_index"] = grp[0]["ocr_region_index"]
+                blk_entry["source_region_bbox"] = grp[0]["ocr_region_bbox"]
+            blocks.append(blk_entry)
 
-    # Multi-column reading-order sort: cluster blocks into column bands when wide gap exists,
-    # while keeping full-width top banners first.
     if blocks:
-        # Approximate visual reading order preserving Tesseract column flow while ordering top-to-bottom within columns.
         min_x = min(b["bbox"][0] for b in blocks)
         max_x = max(b["bbox"][2] for b in blocks)
         mid_x = (min_x + max_x) / 2.0
@@ -340,13 +609,12 @@ def _build_ocr_blocks(
                 b for b in blocks if b not in left_col and b not in right_col and b["bbox"][1] < 600
             ]
             remaining = [b for b in blocks if b not in left_col and b not in right_col and b not in top_banners]
-            ordered = (
+            blocks = (
                 sorted(top_banners, key=lambda b: b["bbox"][1])
                 + sorted(left_col, key=lambda b: b["bbox"][1])
                 + sorted(right_col, key=lambda b: b["bbox"][1])
                 + sorted(remaining, key=lambda b: (b["bbox"][1], b["bbox"][0]))
             )
-            blocks = ordered
         else:
             blocks.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
 
@@ -361,20 +629,42 @@ def extract_narrative_content(
     page_image: Image.Image | None = None,
     ocr_words_psm3: Sequence[dict[str, Any]] | None = None,
     ocr_confidence: float | None = None,
+    hybrid_region_words: Sequence[dict[str, Any]] | None = None,
+    hybrid_region_summaries: Sequence[dict[str, Any]] | None = None,
     excluded_bboxes: Sequence[tuple[float, float, float, float]] = (),
+    preprocessing_details: dict[str, Any] | None = None,
+    applied_rotation_override: int | None = None,
+    skew_angle: float = 0.0,
     dpi: int = RENDER_DPI,
 ) -> dict[str, Any]:
     """Extract structured narrative headings and paragraphs with coordinates and provenance."""
     scale = dpi / 72.0
-    pixel_width = float(page.rect.width * scale)
-    pixel_height = float(page.rect.height * scale)
+    pixel_width = float(page_image.width) if page_image is not None else float(page.rect.width * scale)
+    pixel_height = float(page_image.height) if page_image is not None else float(page.rect.height * scale)
     warnings: list[str] = []
-    applied_rotation = int(page.rotation or 0)
+    applied_rotation = (
+        int(applied_rotation_override)
+        if applied_rotation_override is not None
+        else int(page.rotation or 0)
+    )
 
     if has_extractable_text:
-        method = "pymupdf"
-        raw_blocks, median_h = _extract_pymupdf_blocks(page, scale, excluded_bboxes)
-        mean_conf = 100.0
+        native_blocks, median_h = _extract_pymupdf_blocks(page, scale, excluded_bboxes)
+        if hybrid_region_words:
+            # Hybrid pages preserve native blocks AND merge region-OCR blocks without full-page OCR.
+            ocr_blocks, ocr_med_h = _build_ocr_blocks(hybrid_region_words, excluded_bboxes)
+            median_h = median_h or ocr_med_h
+            raw_blocks = sorted(
+                native_blocks + ocr_blocks,
+                key=lambda b: (round(b["bbox"][1] / 16.0), b["bbox"][0]),
+            )
+            method = "hybrid_native_plus_region_ocr"
+            confs = [float(b["confidence"]) for b in raw_blocks if b.get("confidence") is not None]
+            mean_conf = round(sum(confs) / len(confs), 2) if confs else 100.0
+        else:
+            raw_blocks = native_blocks
+            method = "pymupdf"
+            mean_conf = 100.0
     else:
         if ocr_words_psm3 is not None and ocr_confidence is not None:
             words = list(ocr_words_psm3)
@@ -389,7 +679,7 @@ def extract_narrative_content(
         method = "tesseract_psm3"
         raw_blocks, median_h = _build_ocr_blocks(words, excluded_bboxes)
 
-    if method == "tesseract_psm3" and mean_conf > 0 and mean_conf < 70.0:
+    if method in {"tesseract_psm3", "hybrid_native_plus_region_ocr"} and mean_conf > 0 and mean_conf < 70.0:
         warnings.append(
             f"Low average narrative OCR confidence ({mean_conf:.1f}%) on page {page_number}."
         )
@@ -411,15 +701,19 @@ def extract_narrative_content(
             pixel_height,
             is_bold=bool(blk.get("is_bold")),
         )
-        entry = {
+        entry: dict[str, Any] = {
             "block_index": idx,
             "role": role,
             "text": blk["text"],
             "bbox": blk["bbox"],
             "page_number": page_number,
-            "extraction_method": method,
+            "extraction_method": blk.get("extraction_method", method),
             "confidence": blk["confidence"],
         }
+        if blk.get("source_region_index") is not None:
+            entry["source_region_index"] = blk["source_region_index"]
+            entry["source_region_bbox"] = blk["source_region_bbox"]
+
         structured_blocks.append(entry)
 
         if role in {"heading", "subheading"}:
@@ -445,6 +739,9 @@ def extract_narrative_content(
         "extraction_method": method,
         "average_confidence": round(mean_conf, 2),
         "rotation": applied_rotation,
+        "skew_angle": skew_angle,
+        "preprocessing": preprocessing_details,
+        "hybrid_regions": list(hybrid_region_summaries or []),
         "blocks": structured_blocks,
         "headings": headings,
         "paragraphs": paragraphs,

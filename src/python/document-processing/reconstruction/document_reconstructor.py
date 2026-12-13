@@ -22,8 +22,12 @@ from charts.chart_extractor import extract_page_charts  # noqa: E402
 from extraction.image_extractor import extract_page_images  # noqa: E402
 from extraction.narrative_extractor import (  # noqa: E402
     extract_narrative_content,
+    normalize_page_orientation_and_skew,
+    pdf_rect_to_display_bbox,
     render_page_image,
-    run_ocr_psm3,
+    rotate_pixel_bbox,
+    run_hybrid_region_ocr,
+    run_ocr_psm3_detailed,
 )
 from extraction.page_classifier import classify_page  # noqa: E402
 from extraction.pdf_inspector import RENDER_DPI, inspect_page  # noqa: E402
@@ -42,7 +46,7 @@ def _compute_file_sha256(file_path: Path) -> str:
 
 
 def _pymupdf_words_as_ocr_tokens(page: pymupdf.Page, scale: float) -> list[dict[str, Any]]:
-    """Extract PyMuPDF word tuples formatted identically to OCR word dictionaries."""
+    """Extract PyMuPDF word tuples in display-rotated coordinates formatted as token dicts."""
     tokens: list[dict[str, Any]] = []
     # (x0, y0, x1, y1, "word", block_no, line_no, word_no)
     for item in page.get_text("words"):
@@ -50,10 +54,11 @@ def _pymupdf_words_as_ocr_tokens(page: pymupdf.Page, scale: float) -> list[dict[
         text = str(word).strip()
         if not text:
             continue
-        left = round(x0 * scale)
-        top = round(y0 * scale)
-        right = round(x1 * scale)
-        bottom = round(y1 * scale)
+        disp = pdf_rect_to_display_bbox((x0, y0, x1, y1), page, scale)
+        left = round(disp[0])
+        top = round(disp[1])
+        right = round(disp[2])
+        bottom = round(disp[3])
         tokens.append(
             {
                 "text": text,
@@ -67,6 +72,7 @@ def _pymupdf_words_as_ocr_tokens(page: pymupdf.Page, scale: float) -> list[dict[
                 "block_num": int(block_no),
                 "par_num": 0,
                 "line_num": int(line_no),
+                "source": "pymupdf_native",
             }
         )
     return tokens
@@ -264,27 +270,72 @@ def process_pdf_document(
                     dpi=dpi,
                 )
 
-                # 2. Render once when OCR or visual/chart/table inspection is needed.
+                # 2. Render once when OCR, hybrid region OCR, or visual/chart/table inspection is needed.
                 page_image = None
                 rendered_path: Path | None = None
-                if (
+                is_strictly_blank = inspection.get("content_mode") == "blank"
+                needs_render = (not is_strictly_blank) and (
                     inspection["requires_ocr"]
+                    or inspection.get("requires_partial_ocr")
                     or inspection["drawing_count"] > 40
                     or inspection["image_count"] > 0
-                ):
+                )
+                if needs_render:
                     page_image = render_page_image(page, dpi=dpi)
                     rendered_path = renders_dir / f"page_{page_num:03d}_300dpi.png"
                     page_image.save(str(rendered_path), format="PNG")
 
-                # 3. Get layout tokens ONCE (PyMuPDF if extractable text, else Tesseract PSM 3).
-                if inspection["has_extractable_text"]:
+                # 3. Extract tokens cleanly: native PyMuPDF, hybrid region OCR, or full-page OCR.
+                hybrid_region_words: list[dict[str, Any]] = []
+                hybrid_region_summaries: list[dict[str, Any]] = []
+                prep_details: dict[str, Any] | None = None
+                skew_angle = 0.0
+
+                if is_strictly_blank:
+                    layout_tokens = []
+                    ocr_conf = 0.0
+                elif inspection["has_extractable_text"]:
                     layout_tokens = _pymupdf_words_as_ocr_tokens(page, scale)
                     ocr_conf = 100.0
+                    if inspection.get("requires_partial_ocr") and page_image is not None:
+                        hybrid_region_words, hybrid_region_summaries = run_hybrid_region_ocr(
+                            page_image,
+                            inspection.get("ocr_regions") or [],
+                            layout_tokens,
+                        )
+                        if hybrid_region_words:
+                            layout_tokens = layout_tokens + hybrid_region_words
                 else:
                     assert page_image is not None
-                    layout_tokens, ocr_conf, detected_rot = run_ocr_psm3(page_image)
-                    if detected_rot:
-                        inspection["rotation"] = (inspection["rotation"] + detected_rot) % 360
+                    pre_w, pre_h = float(page_image.width), float(page_image.height)
+                    norm_img, detected_rot, skew_angle, orient_meta = (
+                        normalize_page_orientation_and_skew(
+                            page_image,
+                            allow_osd=True,
+                            allow_deskew=True,
+                        )
+                    )
+                    if detected_rot or abs(skew_angle) >= 0.6:
+                        page_image = norm_img
+                        if rendered_path is not None:
+                            page_image.save(str(rendered_path), format="PNG")
+                        if detected_rot:
+                            inspection["rotation"] = (inspection["rotation"] + detected_rot) % 360
+                            inspection["pixel_width"] = page_image.width
+                            inspection["pixel_height"] = page_image.height
+                            for img_rec in page_images:
+                                img_rec["bbox"] = rotate_pixel_bbox(
+                                    img_rec["bbox"], detected_rot, pre_w, pre_h
+                                )
+                    inspection["skew_angle"] = skew_angle
+                    inspection["orientation_details"] = orient_meta
+
+                    layout_tokens, ocr_conf, _unused_rot, prep_details = run_ocr_psm3_detailed(
+                        page_image,
+                        auto_rotate=False,
+                        auto_deskew=False,
+                        selective_preprocess=True,
+                    )
 
                 # 4. Extract chart candidates anchored by Figure/Chart titles.
                 page_charts = (
@@ -312,13 +363,48 @@ def process_pdf_document(
                 excluded_bboxes: list[tuple[float, float, float, float]] = [
                     tuple(float(v) for v in c["bbox"]) for c in page_charts
                 ]
+                hybrid_ocr_boxes = [
+                    tuple(float(v) for v in r)
+                    for r in (inspection.get("ocr_regions") or [])
+                ] if inspection.get("requires_partial_ocr") else []
+                overlaid_raster_boxes = [
+                    tuple(float(v) for v in r["bbox"])
+                    for r in (inspection.get("raster_regions") or [])
+                    if r.get("overlaps_digital_text")
+                ]
+                page_area = max(
+                    1.0,
+                    float(inspection.get("pixel_width", 2550))
+                    * float(inspection.get("pixel_height", 3300)),
+                )
+                is_scanned_mode = inspection.get("content_mode") == "scanned"
                 for img_rec in page_images:
                     if int(img_rec.get("width", 0)) >= 48 and int(img_rec.get("height", 0)) >= 48:
-                        excluded_bboxes.append(tuple(float(v) for v in img_rec["bbox"]))
+                        ib = tuple(float(v) for v in img_rec["bbox"])
+                        ib_area = max(0.0, (ib[2] - ib[0]) * (ib[3] - ib[1]))
+                        # Keep text extracted from scanned page canvases, hybrid OCR regions, or OCR overlays.
+                        is_scanned_canvas = is_scanned_mode and (ib_area / page_area) >= 0.20
+                        is_ocr_target = is_scanned_canvas or any(
+                            abs(ib[0] - hb[0]) <= 5 and abs(ib[1] - hb[1]) <= 5
+                            and abs(ib[2] - hb[2]) <= 5 and abs(ib[3] - hb[3]) <= 5
+                            for hb in (hybrid_ocr_boxes + overlaid_raster_boxes)
+                        )
+                        if not is_ocr_target:
+                            excluded_bboxes.append(ib)
 
-                if "FINANCIAL_TABLE" in classification["labels"] and rendered_path is not None:
+                if "FINANCIAL_TABLE" in classification["labels"]:
+                    if rendered_path is None:
+                        page_image = render_page_image(page, dpi=dpi)
+                        rendered_path = renders_dir / f"page_{page_num:03d}_300dpi.png"
+                        page_image.save(str(rendered_path), format="PNG")
                     try:
-                        table_res = run_financial_table_pipeline(rendered_path)
+                        table_res = run_financial_table_pipeline(
+                            rendered_path,
+                            precomputed_tokens=(
+                                layout_tokens if inspection["has_extractable_text"] else None
+                            ),
+                            precomputed_image=page_image,
+                        )
                         serialized_table = _serialize_financial_table(
                             table_res, page_num, layout_tokens
                         )
@@ -339,7 +425,12 @@ def process_pdf_document(
                     page_image=page_image,
                     ocr_words_psm3=layout_tokens,
                     ocr_confidence=ocr_conf,
+                    hybrid_region_words=hybrid_region_words,
+                    hybrid_region_summaries=hybrid_region_summaries,
                     excluded_bboxes=excluded_bboxes,
+                    preprocessing_details=prep_details,
+                    applied_rotation_override=inspection["rotation"],
+                    skew_angle=skew_angle,
                     dpi=dpi,
                 )
                 page_warnings.extend(narrative.get("warnings", []))
@@ -373,6 +464,7 @@ def process_pdf_document(
                         "error": None,
                         "inspection": inspection,
                         "classification": classification,
+                        "routing": classification.get("routing"),
                         "narrative": narrative,
                         "tables": page_tables,
                         "charts": page_charts,
@@ -397,8 +489,10 @@ def process_pdf_document(
                             "labels": ["UNKNOWN"],
                             "primary_label": "UNKNOWN",
                             "confidence": 0.0,
+                            "routing": None,
                             "evidence": {},
                         },
+                        "routing": None,
                         "narrative": None,
                         "tables": [],
                         "charts": [],

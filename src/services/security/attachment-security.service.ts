@@ -1,11 +1,16 @@
-
 import prisma from "../../config/database.js";
 import { ApiError } from "../../utils/api-error.js";
 import { validateAttachmentIntegrity } from "../attachment/attachment-integrity.service.js";
-import { scanFileWithClamAV } from "./clamav.service.js";
+import { scanFileWithClamAV, type ClamAVScanResult } from "./clamav.service.js";
 
-export async function secureAttachment(attachmentId: string) {
-  // 1. Find the attachment in PostgreSQL.
+export interface SecureAttachmentOptions {
+  scanner?: (filePath: string) => Promise<ClamAVScanResult>;
+}
+
+export async function secureAttachment(
+  attachmentId: string,
+  options: SecureAttachmentOptions = {}
+) {
   const attachment = await prisma.attachment.findUnique({
     where: { id: attachmentId },
   });
@@ -14,7 +19,8 @@ export async function secureAttachment(attachmentId: string) {
     throw new ApiError(404, "Attachment record not found.");
   }
 
-  // 2. Mark the attachment as currently being scanned.
+  const scanner = options.scanner ?? scanFileWithClamAV;
+
   await prisma.attachment.update({
     where: { id: attachmentId },
     data: {
@@ -25,11 +31,15 @@ export async function secureAttachment(attachmentId: string) {
   });
 
   try {
-    // 3. Validate attachment integrity.
-    const integrityResult =
-      await validateAttachmentIntegrity(attachmentId);
+    // Stage 1: Verify byte integrity, SHA-256, and content signature (plus PDF structure if PDF).
+    const integrityResult = await validateAttachmentIntegrity(attachmentId);
 
-    if (!integrityResult.isValid) {
+    const basicFileIntegrityOk =
+      integrityResult.checks.fileExists &&
+      integrityResult.checks.fileSizeMatches &&
+      integrityResult.checks.hashMatches;
+
+    if (!basicFileIntegrityOk) {
       const scanResult = {
         stage: "INTEGRITY_VALIDATION",
         status: "FAILED",
@@ -41,6 +51,8 @@ export async function secureAttachment(attachmentId: string) {
         where: { id: attachmentId },
         data: {
           scanStatus: "ERROR",
+          detectedMimeType: integrityResult.detectedMimeType,
+          isPdf: integrityResult.isPdfSignature,
           scanResult: JSON.stringify(scanResult),
           scannedAt: new Date(),
         },
@@ -49,36 +61,106 @@ export async function secureAttachment(attachmentId: string) {
       return {
         attachmentId,
         status: "ERROR" as const,
-        message: "Attachment integrity validation failed.",
+        isPdf: integrityResult.isPdfSignature,
+        pdfStatus: integrityResult.pdfStatus,
+        message: "Attachment file integrity validation failed.",
         details: integrityResult,
       };
     }
 
-    // 4. Run ClamAV only after integrity validation succeeds.
-    const clamavResult = await scanFileWithClamAV(
-      attachment.storagePath
-    );
+    // Stage 2: Run ClamAV malware scan on BOTH PDF and non-PDF attachments.
+    const clamavResult = await scanner(attachment.storagePath);
 
-    // 5. Map ClamAV result to the database status.
-    const scanStatus =
-      clamavResult.status === "CLEAN"
-        ? "CLEAN"
-        : clamavResult.status === "INFECTED"
-          ? "INFECTED"
-          : "ERROR";
+    if (clamavResult.status !== "CLEAN") {
+      const scanStatus =
+        clamavResult.status === "INFECTED" ? "INFECTED" : "ERROR";
 
+      const scanResult = {
+        stage: "CLAMAV_SCAN",
+        status: clamavResult.status,
+        message: clamavResult.message,
+        detectedMimeType: integrityResult.detectedMimeType,
+        isPdf: integrityResult.isPdfSignature,
+        pdfStatus: integrityResult.pdfStatus,
+      };
+
+      await prisma.attachment.update({
+        where: { id: attachmentId },
+        data: {
+          scanStatus,
+          detectedMimeType: integrityResult.detectedMimeType,
+          isPdf: integrityResult.isPdfSignature,
+          approvalStatus: "REJECTED",
+          scanResult: JSON.stringify(scanResult),
+          scannedAt: new Date(),
+        },
+      });
+
+      return {
+        attachmentId,
+        status: scanStatus,
+        isPdf: integrityResult.isPdfSignature,
+        pdfStatus: integrityResult.pdfStatus,
+        message: clamavResult.message,
+        integrityValidated: true,
+      };
+    }
+
+    // Stage 3: Separate PDF structural gate (ENCRYPTED_PDF / CORRUPTED_PDF rejected from approval).
+    if (integrityResult.isPdfSignature && !integrityResult.checks.validPdfStructure) {
+      const scanResult = {
+        stage: "PDF_STRUCTURAL_VALIDATION",
+        status: integrityResult.pdfStatus ?? "CORRUPTED_PDF",
+        clamav: clamavResult,
+        errors: integrityResult.errors,
+        checks: integrityResult.checks,
+      };
+
+      await prisma.attachment.update({
+        where: { id: attachmentId },
+        data: {
+          scanStatus: "ERROR",
+          detectedMimeType: integrityResult.detectedMimeType,
+          isPdf: true,
+          approvalStatus: "REJECTED",
+          scanResult: JSON.stringify(scanResult),
+          scannedAt: new Date(),
+        },
+      });
+
+      return {
+        attachmentId,
+        status: "ERROR" as const,
+        isPdf: true,
+        pdfStatus: integrityResult.pdfStatus,
+        message:
+          integrityResult.errors[0] ||
+          `PDF structural validation failed (${integrityResult.pdfStatus}).`,
+        details: integrityResult,
+      };
+    }
+
+    // Benign non-PDF attachments are CLEAN malware-wise but marked REJECTED for PDF extraction.
+    const isCleanNonPdf = !integrityResult.isPdfSignature;
     const scanResult = {
-      stage: "CLAMAV_SCAN",
-      status: clamavResult.status,
-      message: clamavResult.message,
-      integrityValidated: true,
+      stage: "SECURITY_COMPLETE",
+      clamav: clamavResult,
+      detectedMimeType: integrityResult.detectedMimeType,
+      isPdf: integrityResult.isPdfSignature,
+      pdfStatus: integrityResult.pdfStatus,
+      pageCount: integrityResult.pageCount,
+      policyNote: isCleanNonPdf
+        ? "Clean non-PDF attachment retained in quarantine; excluded from PDF extraction."
+        : null,
     };
 
-    // 6. Persist the scan result.
     await prisma.attachment.update({
       where: { id: attachmentId },
       data: {
-        scanStatus,
+        scanStatus: "CLEAN",
+        detectedMimeType: integrityResult.detectedMimeType,
+        isPdf: integrityResult.isPdfSignature,
+        ...(isCleanNonPdf ? { approvalStatus: "REJECTED" } : {}),
         scanResult: JSON.stringify(scanResult),
         scannedAt: new Date(),
       },
@@ -86,12 +168,15 @@ export async function secureAttachment(attachmentId: string) {
 
     return {
       attachmentId,
-      status: scanStatus,
+      status: "CLEAN" as const,
+      isPdf: integrityResult.isPdfSignature,
+      pdfStatus: integrityResult.pdfStatus,
+      pageCount: integrityResult.pageCount,
+      detectedMimeType: integrityResult.detectedMimeType,
       message: clamavResult.message,
       integrityValidated: true,
     };
   } catch (error) {
-    // 7. Mark unexpected processing failures as ERROR.
     try {
       await prisma.attachment.update({
         where: { id: attachmentId },

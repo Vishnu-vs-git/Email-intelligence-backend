@@ -219,15 +219,36 @@ export async function retryDocumentProcessingController(
       typeof req.body?.pages === "string" ? req.body.pages : undefined;
     const forceSync = req.query.sync === "true";
 
-    const document = await prisma.document.findUnique({ where: { id } });
+    const document = await prisma.document.findUnique({
+      where: { id },
+      include: {
+        attachments: {
+          where: { approvalStatus: "APPROVED" },
+          orderBy: { createdAt: "asc" },
+          take: 1,
+          select: { id: true },
+        },
+      },
+    });
     if (!document) {
       res.status(404).json({ success: false, message: "Document not found." });
       return;
     }
 
+    const effectiveAttachmentId =
+      document.attachmentId ?? document.attachments[0]?.id ?? null;
+
+    if (!effectiveAttachmentId) {
+      res.status(422).json({
+        success: false,
+        message: "Document has no linked approved attachment to reprocess.",
+      });
+      return;
+    }
+
     if (!forceSync && (await isRedisAvailable())) {
       const queued = await enqueueDocumentExtraction({
-        attachmentId: document.attachmentId,
+        attachmentId: effectiveAttachmentId,
         documentId: document.id,
         pages,
       });
@@ -239,7 +260,7 @@ export async function retryDocumentProcessingController(
       return;
     }
 
-    const result = await processApprovedAttachmentDocument(document.attachmentId, {
+    const result = await processApprovedAttachmentDocument(effectiveAttachmentId, {
       pages,
     });
     res.status(200).json({

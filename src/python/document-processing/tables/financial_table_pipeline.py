@@ -429,9 +429,39 @@ def _serialize_association_record(rec: AssociationRecord) -> dict[str, Any]:
     return meta
 
 
+def _coerce_precomputed_tokens(
+    precomputed_tokens: Sequence[Any],
+) -> list[OCRToken]:
+    """Convert raw token dicts or OCRToken instances into normalized OCRToken objects."""
+    coerced: list[OCRToken] = []
+    for tok in precomputed_tokens:
+        if isinstance(tok, OCRToken):
+            coerced.append(tok)
+            continue
+        text = str(tok.get("text", "")).strip()
+        if not text:
+            continue
+        coerced.append(
+            OCRToken(
+                text=text,
+                left=int(tok["left"]),
+                top=int(tok["top"]),
+                width=max(1, int(tok.get("width", int(tok.get("right", 0)) - int(tok["left"])))),
+                height=max(1, int(tok.get("height", int(tok.get("bottom", 0)) - int(tok["top"])))),
+                confidence=float(tok.get("confidence", 100.0)),
+                source=str(tok.get("source", "pymupdf_native")),
+                psm=int(tok.get("psm", 0)),
+            )
+        )
+    return coerced
+
+
 def run_financial_table_pipeline(
     image_path: str | Path,
     config: PipelineConfig | None = None,
+    *,
+    precomputed_tokens: Sequence[Any] | None = None,
+    precomputed_image: Image.Image | None = None,
 ) -> FinancialTableResult:
     """Execute the full financial table extraction pipeline for a single page image."""
     cfg = config or PipelineConfig()
@@ -440,11 +470,18 @@ def run_financial_table_pipeline(
     if cfg.tesseract_cmd.is_file():
         pytesseract.pytesseract.tesseract_cmd = str(cfg.tesseract_cmd)
 
-    # Single full-page OCR pass shared across note-column detection and row reconstruction.
-    image = Image.open(resolved_path).convert("RGB")
-    _, all_tokens = extract_ocr_tokens(
-        image, psm=cfg.full_page_psm, source="full_page_ocr"
+    # Reuse provided rendered image and native tokens when available to avoid redundant OCR.
+    image = (
+        precomputed_image.convert("RGB")
+        if precomputed_image is not None
+        else Image.open(resolved_path).convert("RGB")
     )
+    if precomputed_tokens is not None:
+        all_tokens = _coerce_precomputed_tokens(precomputed_tokens)
+    else:
+        _, all_tokens = extract_ocr_tokens(
+            image, psm=cfg.full_page_psm, source="full_page_ocr"
+        )
     numeric_tokens = [token for token in all_tokens if is_numeric_token(token.text)]
 
     note_column_band, detected_y_bounds, note_tokens, _ = detect_note_column(

@@ -33,6 +33,18 @@ export class OllamaHttpError extends Error {
   }
 }
 
+export function isOllamaContextLengthError(error: unknown): boolean {
+  if (error instanceof OllamaHttpError && error.status === 400) {
+    return /context\s*length|too\s+long|exceeds.*context|max.*tokens/i.test(
+      error.message
+    );
+  }
+  if (error instanceof Error) {
+    return /input length exceeds the context length/i.test(error.message);
+  }
+  return false;
+}
+
 export function applyNomicPrefix(
   text: string,
   taskType: EmbeddingTaskType

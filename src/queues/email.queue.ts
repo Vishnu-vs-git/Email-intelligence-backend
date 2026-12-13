@@ -5,10 +5,13 @@ export interface EmailProcessJobData {
   emailId: string;
   pages?: string;
   skipEmbeddings?: boolean;
+  asyncFanOut?: boolean;
   idempotencyKey: string;
 }
 
-export async function enqueueEmailProcessing(data: Omit<EmailProcessJobData, "idempotencyKey">) {
+export async function enqueueEmailProcessing(
+  data: Omit<EmailProcessJobData, "idempotencyKey">
+) {
   const idempotencyKey = `email-process:${data.emailId}:${data.pages ?? "all"}`;
   const queue = getQueue(QUEUE_NAMES.EMAIL);
   const job = await queue.add(

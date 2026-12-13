@@ -1,19 +1,28 @@
-
 import { createReadStream } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import prisma from "../../config/database.js";
 import { ApiError } from "../../utils/api-error.js";
+import {
+  detectFileSignatureFromPath,
+  validatePdfStructure,
+  type PdfValidationStatus,
+} from "../security/file-validation.service.js";
 
 export interface AttachmentIntegrityResult {
   attachmentId: string;
   fileName: string;
   isValid: boolean;
+  detectedMimeType: string;
+  isPdfSignature: boolean;
+  pdfStatus: PdfValidationStatus | null;
+  pageCount: number | null;
   checks: {
     fileExists: boolean;
     fileSizeMatches: boolean;
     hashMatches: boolean;
     validPdfSignature: boolean;
+    validPdfStructure: boolean;
   };
   actualFileSize: number;
   actualFileHash: string;
@@ -22,20 +31,16 @@ export interface AttachmentIntegrityResult {
 
 async function calculateFileHash(filePath: string): Promise<string> {
   const hash = createHash("sha256");
-
   const fileStream = createReadStream(filePath);
-
   for await (const chunk of fileStream) {
     hash.update(chunk);
   }
-
   return hash.digest("hex");
 }
 
 export async function validateAttachmentIntegrity(
   attachmentId: string
 ): Promise<AttachmentIntegrityResult> {
-  // 1. Retrieve attachment metadata from PostgreSQL.
   const attachment = await prisma.attachment.findUnique({
     where: { id: attachmentId },
   });
@@ -45,45 +50,45 @@ export async function validateAttachmentIntegrity(
   }
 
   const errors: string[] = [];
-
-  // 2. Check whether the file exists.
   let fileExists = false;
   let actualFileSize = 0;
   let actualFileHash = "";
-  let validPdfSignature = false;
+  let detectedMimeType = "application/octet-stream";
+  let isPdfSignature = false;
+  let pdfStatus: PdfValidationStatus | null = null;
+  let pageCount: number | null = null;
+  let validPdfStructure = false;
 
   try {
     const fileStats = await stat(attachment.storagePath);
-
     if (!fileStats.isFile()) {
       throw new Error("Stored attachment path is not a file.");
     }
 
     fileExists = true;
     actualFileSize = fileStats.size;
-
-    // 3. Read the beginning of the file to check its PDF signature.
-    const fileHandle = await open(attachment.storagePath, "r");
-
-    try {
-      const headerBuffer = Buffer.alloc(1024);
-      const { bytesRead } = await fileHandle.read(
-        headerBuffer,
-        0,
-        headerBuffer.length,
-        0
-      );
-
-      const header = headerBuffer.subarray(0, bytesRead);
-
-      // PDF header should appear at or near the beginning.
-      validPdfSignature = header.indexOf(Buffer.from("%PDF-")) !== -1;
-    } finally {
-      await fileHandle.close();
-    }
-
-    // 4. Calculate the actual SHA-256 hash.
     actualFileHash = await calculateFileHash(attachment.storagePath);
+
+    const sig = await detectFileSignatureFromPath(attachment.storagePath);
+    detectedMimeType = sig.detectedMimeType;
+    isPdfSignature = sig.isPdfSignature;
+
+    if (isPdfSignature) {
+      const structural = await validatePdfStructure(attachment.storagePath);
+      pdfStatus = structural.status;
+      pageCount = structural.pageCount;
+      validPdfStructure = structural.status === "VALID_PDF";
+
+      if (structural.status === "ENCRYPTED_PDF") {
+        errors.push(
+          structural.error || "Attachment is an encrypted PDF and cannot be processed."
+        );
+      } else if (structural.status !== "VALID_PDF") {
+        errors.push(
+          structural.error || `PDF structural validation failed (${structural.status}).`
+        );
+      }
+    }
   } catch (error) {
     if (
       typeof error === "object" &&
@@ -97,45 +102,38 @@ export async function validateAttachmentIntegrity(
     }
   }
 
-  // 5. Compare actual size with the database value.
   const fileSizeMatches =
-    fileExists &&
-    BigInt(actualFileSize) === attachment.fileSize;
-
-  // 6. Compare actual hash with the database hash.
+    fileExists && BigInt(actualFileSize) === attachment.fileSize;
   const hashMatches =
-    fileExists &&
-    actualFileHash === attachment.fileHash;
+    fileExists && actualFileHash === attachment.fileHash;
 
-  // 7. Collect validation errors.
   if (fileExists && !fileSizeMatches) {
     errors.push("Attachment file size does not match database metadata.");
   }
-
   if (fileExists && !hashMatches) {
     errors.push("Attachment SHA-256 hash does not match database metadata.");
   }
 
-  if (fileExists && !validPdfSignature) {
-    errors.push("Attachment does not contain a valid PDF header.");
-  }
-
-  // 8. Return integrity validation results.
   const isValid =
     fileExists &&
     fileSizeMatches &&
     hashMatches &&
-    validPdfSignature;
+    (!isPdfSignature || validPdfStructure);
 
   return {
     attachmentId: attachment.id,
     fileName: attachment.originalName,
     isValid,
+    detectedMimeType,
+    isPdfSignature,
+    pdfStatus,
+    pageCount,
     checks: {
       fileExists,
       fileSizeMatches,
       hashMatches,
-      validPdfSignature,
+      validPdfSignature: isPdfSignature,
+      validPdfStructure: isPdfSignature ? validPdfStructure : false,
     },
     actualFileSize,
     actualFileHash,

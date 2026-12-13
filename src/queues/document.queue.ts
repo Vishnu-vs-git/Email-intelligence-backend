@@ -12,7 +12,9 @@ export interface DocumentExtractionJobData {
 export async function enqueueDocumentExtraction(
   data: Omit<DocumentExtractionJobData, "idempotencyKey">
 ) {
-  const idempotencyKey = `pdf-extract:${data.attachmentId}:${data.pages ?? "all"}`;
+  const idempotencyKey = data.documentId
+    ? `doc-extract:${data.documentId}:${data.pages ?? "all"}`
+    : `pdf-extract:${data.attachmentId}:${data.pages ?? "all"}`;
   const queue = getQueue(QUEUE_NAMES.DOCUMENT);
   const job = await queue.add(
     "extract-document",

@@ -4,8 +4,10 @@ import { QUEUE_NAMES } from "../../queues/queue.js";
 import type { DocumentExtractionJobData } from "../../queues/document.queue.js";
 import { processApprovedAttachmentDocument } from "../../services/document/document-processing.service.js";
 import {
+  isFinalJobAttempt,
   markJobCompleted,
   markJobFailed,
+  markJobRetryPending,
   markJobRunning,
 } from "../../repositories/processing.repository.js";
 
@@ -21,7 +23,11 @@ export async function processDocumentJob(job: Job<DocumentExtractionJobData>) {
     return result;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    await markJobFailed(idempotencyKey, msg);
+    if (isFinalJobAttempt(job)) {
+      await markJobFailed(idempotencyKey, msg);
+    } else {
+      await markJobRetryPending(idempotencyKey, msg);
+    }
     throw error;
   }
 }

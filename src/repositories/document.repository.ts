@@ -12,8 +12,10 @@ export interface PythonExtractionPage {
     labels?: string[];
     primary_label?: string;
     confidence?: number;
+    routing?: Record<string, unknown>;
     evidence?: Record<string, unknown>;
   };
+  routing?: Record<string, unknown> | null;
   narrative?: {
     extraction_method?: string;
     average_confidence?: number;
@@ -110,39 +112,261 @@ function toJson(value: unknown): Prisma.InputJsonValue {
   return value as Prisma.InputJsonValue;
 }
 
-export async function createOrReuseDocumentForAttachment(attachmentId: string) {
-  const attachment = await prisma.attachment.findUnique({
+export interface LinkedDocumentResult {
+  document: Awaited<ReturnType<typeof prisma.document.findUniqueOrThrow>>;
+  createdNew: boolean;
+  linkedExisting: boolean;
+}
+
+/**
+ * Links an approved PDF attachment to an existing Document matching (tenantId, ownerId, fileHash)
+ * or creates a new canonical Document inside an advisory-locked PostgreSQL transaction.
+ */
+export async function linkOrCreateDocumentForAttachment(
+  attachmentId: string
+): Promise<LinkedDocumentResult> {
+  const precheck = await prisma.attachment.findUnique({
     where: { id: attachmentId },
-    include: { document: true },
+    select: {
+      id: true,
+      tenantId: true,
+      ownerId: true,
+      fileHash: true,
+      scanStatus: true,
+      approvalStatus: true,
+      isPdf: true,
+      approvedStoragePath: true,
+    },
   });
 
-  if (!attachment) {
+  if (!precheck) {
     throw new ApiError(404, "Attachment record not found.");
   }
-
-  if (attachment.scanStatus !== "CLEAN" || attachment.approvalStatus !== "APPROVED") {
+  if (precheck.scanStatus !== "CLEAN" || precheck.approvalStatus !== "APPROVED") {
     throw new ApiError(
       403,
       "Only CLEAN and APPROVED attachments can be registered as documents."
     );
   }
-
-  if (!attachment.approvedStoragePath) {
+  if (!precheck.isPdf) {
+    throw new ApiError(422, "Only verified PDF attachments can be registered as documents.");
+  }
+  if (!precheck.approvedStoragePath) {
     throw new ApiError(422, "Approved attachment storage path is missing.");
   }
 
-  if (attachment.document) {
-    return attachment.document;
-  }
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(
+      `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+      `${precheck.tenantId}:${precheck.ownerId}`,
+      precheck.fileHash
+    );
 
-  return prisma.document.create({
-    data: {
-      attachmentId: attachment.id,
-      originalName: attachment.originalName,
-      storageUrl: attachment.approvedStoragePath,
-      fileHash: attachment.fileHash,
-      status: "PENDING",
-    },
+    const lockedAttRows = await tx.$queryRawUnsafe<
+      Array<{
+        id: string;
+        tenantId: string;
+        ownerId: string;
+        originalName: string;
+        fileHash: string;
+        approvedStoragePath: string | null;
+        documentId: string | null;
+        scanStatus: string;
+        approvalStatus: string;
+        isPdf: boolean;
+      }>
+    >(
+      `SELECT id::text, "tenantId", "ownerId", "originalName", "fileHash", "approvedStoragePath",
+              "documentId"::text, "scanStatus"::text, "approvalStatus"::text, "isPdf"
+       FROM "Attachment"
+       WHERE id = $1::uuid FOR UPDATE`,
+      attachmentId
+    );
+
+    if (lockedAttRows.length === 0) {
+      throw new ApiError(404, "Attachment record not found.");
+    }
+    const att = lockedAttRows[0];
+
+    if (att.scanStatus !== "CLEAN" || att.approvalStatus !== "APPROVED" || !att.isPdf) {
+      throw new ApiError(403, "Attachment is not eligible for document registration.");
+    }
+    if (!att.approvedStoragePath) {
+      throw new ApiError(422, "Approved attachment storage path is missing.");
+    }
+
+    if (att.documentId) {
+      const existingById = await tx.document.findUnique({
+        where: { id: att.documentId },
+      });
+      if (existingById) {
+        return {
+          document: existingById,
+          createdNew: false,
+          linkedExisting: true,
+        };
+      }
+    }
+
+    const existingDocRows = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id::text FROM "Document" WHERE "tenantId" = $1 AND "ownerId" = $2 AND "fileHash" = $3 FOR UPDATE`,
+      att.tenantId,
+      att.ownerId,
+      att.fileHash
+    );
+
+    if (existingDocRows.length > 0) {
+      const existingDoc = await tx.document.findUniqueOrThrow({
+        where: { id: existingDocRows[0].id },
+      });
+      await tx.attachment.update({
+        where: { id: att.id },
+        data: {
+          documentId: existingDoc.id,
+          documentTenantId: existingDoc.tenantId,
+          documentOwnerId: existingDoc.ownerId,
+        },
+      });
+      return {
+        document: existingDoc,
+        createdNew: false,
+        linkedExisting: true,
+      };
+    }
+
+    const createdDoc = await tx.document.create({
+      data: {
+        tenantId: att.tenantId,
+        ownerId: att.ownerId,
+        attachmentId: att.id,
+        attachmentTenantId: att.tenantId,
+        attachmentOwnerId: att.ownerId,
+        originalName: att.originalName,
+        storageUrl: att.approvedStoragePath,
+        fileHash: att.fileHash,
+        status: "PENDING",
+      },
+    });
+
+    await tx.attachment.update({
+      where: { id: att.id },
+      data: {
+        documentId: createdDoc.id,
+        documentTenantId: createdDoc.tenantId,
+        documentOwnerId: createdDoc.ownerId,
+      },
+    });
+
+    return {
+      document: createdDoc,
+      createdNew: true,
+      linkedExisting: false,
+    };
+  });
+}
+
+export async function createOrReuseDocumentForAttachment(attachmentId: string) {
+  const { document } = await linkOrCreateDocumentForAttachment(attachmentId);
+  return document;
+}
+
+/**
+ * Safely deletes an email inside its ownership scope while locking affected Documents
+ * so shared documents referenced by other emails/attachments are preserved and only
+ * true orphan documents (0 remaining attachment references) are removed.
+ */
+export async function deleteEmailSafely(
+  emailId: string,
+  actor: { tenantId: string; ownerId: string }
+): Promise<{
+  emailId: string;
+  deletedEmail: boolean;
+  retainedDocumentIds: string[];
+  deletedOrphanDocumentIds: string[];
+}> {
+  return prisma.$transaction(async (tx) => {
+    const targetEmail = await tx.email.findFirst({
+      where: { id: emailId, tenantId: actor.tenantId, ownerId: actor.ownerId },
+      select: { id: true },
+    });
+    if (!targetEmail) {
+      throw new ApiError(404, "Email record not found in your scope.");
+    }
+
+    const refs = await tx.$queryRawUnsafe<
+      Array<{ documentId: string; fileHash: string; tenantId: string; ownerId: string }>
+    >(
+      `SELECT DISTINCT a."documentId"::text AS "documentId", d."fileHash", d."tenantId", d."ownerId"
+       FROM "Attachment" a
+       JOIN "Document" d ON d.id = a."documentId"
+       WHERE a."emailId" = $1::uuid AND a."tenantId" = $2 AND a."ownerId" = $3 AND a."documentId" IS NOT NULL
+       ORDER BY d."fileHash" ASC`,
+      emailId,
+      actor.tenantId,
+      actor.ownerId
+    );
+
+    for (const ref of refs) {
+      await tx.$executeRawUnsafe(
+        `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+        `${ref.tenantId}:${ref.ownerId}`,
+        ref.fileHash
+      );
+    }
+
+    await tx.email.delete({ where: { id: emailId } });
+
+    const retainedDocumentIds: string[] = [];
+    const deletedOrphanDocumentIds: string[] = [];
+
+    for (const ref of refs) {
+      const lockedDocs = await tx.$queryRawUnsafe<
+        Array<{ id: string; attachmentId: string | null }>
+      >(
+        `SELECT id::text, "attachmentId"::text FROM "Document" WHERE id = $1::uuid FOR UPDATE`,
+        ref.documentId
+      );
+      if (lockedDocs.length === 0) continue;
+
+      const remainingCount = await tx.attachment.count({
+        where: { documentId: ref.documentId },
+      });
+
+      if (remainingCount === 0) {
+        await tx.document.delete({ where: { id: ref.documentId } });
+        deletedOrphanDocumentIds.push(ref.documentId);
+      } else {
+        if (!lockedDocs[0].attachmentId) {
+          const nextAtt = await tx.attachment.findFirst({
+            where: {
+              documentId: ref.documentId,
+              tenantId: ref.tenantId,
+              ownerId: ref.ownerId,
+            },
+            orderBy: { createdAt: "asc" },
+            select: { id: true },
+          });
+          if (nextAtt) {
+            await tx.document.update({
+              where: { id: ref.documentId },
+              data: {
+                attachmentId: nextAtt.id,
+                attachmentTenantId: ref.tenantId,
+                attachmentOwnerId: ref.ownerId,
+              },
+            });
+          }
+        }
+        retainedDocumentIds.push(ref.documentId);
+      }
+    }
+
+    return {
+      emailId,
+      deletedEmail: true,
+      retainedDocumentIds,
+      deletedOrphanDocumentIds,
+    };
   });
 }
 
@@ -206,6 +430,7 @@ export async function persistDocumentExtraction(
         structuredContent: toJson({
           narrative: page.narrative ?? null,
           inspection: page.inspection ?? null,
+          routing: page.routing ?? page.classification?.routing ?? null,
         }),
         extractionStatus: page.status === "COMPLETED" ? "COMPLETED" : "FAILED",
         extractionError: page.error ?? null,
@@ -235,6 +460,7 @@ export async function persistDocumentExtraction(
         structuredContent: toJson({
           narrative: page.narrative ?? null,
           inspection: page.inspection ?? null,
+          routing: page.routing ?? page.classification?.routing ?? null,
         }),
         extractionStatus: page.status === "COMPLETED" ? "COMPLETED" : "FAILED",
         extractionError: page.error ?? null,

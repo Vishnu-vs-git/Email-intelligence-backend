@@ -1,56 +1,100 @@
-
-import { simpleParser } from "mailparser";
 import { readFile } from "node:fs/promises";
+import { simpleParser, type AddressObject } from "mailparser";
+
+export interface ParsedMimeStructure {
+  topLevelHeaders: string[];
+  hasTextBody: boolean;
+  hasHtmlBody: boolean;
+  attachmentCount: number;
+  attachments: Array<{
+    attachmentIndex: number;
+    filename: string | null;
+    contentType: string;
+    contentDisposition: string | null;
+    contentId: string | null;
+    size: number;
+  }>;
+}
+
+export interface ParsedEmailAttachment {
+  attachmentIndex: number;
+  filename: string | undefined;
+  contentType: string;
+  contentDisposition: string | undefined;
+  contentId: string | undefined;
+  size: number;
+  content: Buffer;
+}
 
 export interface ParsedEmail {
   messageId: string | undefined;
   from: string | undefined;
   to: string[];
   cc: string[];
+  bcc: string[];
   subject: string | undefined;
   date: Date | undefined;
   text: string | undefined;
   html: string | false | undefined;
-  attachments: {
-    filename: string | undefined;
-    contentType: string;
-    size: number;
-    content: Buffer;
-  }[];
+  mimeStructure: ParsedMimeStructure;
+  attachments: ParsedEmailAttachment[];
 }
 
-export async function parseEmlFile(
-  filePath: string
-): Promise<ParsedEmail> {
-  // 1. Read the EML file from quarantine.
-  const emlBuffer = await readFile(filePath);
+function extractAddresses(
+  field: AddressObject | AddressObject[] | undefined
+): string[] {
+  if (!field) return [];
+  const items = Array.isArray(field) ? field : [field];
+  return items
+    .flatMap((address) =>
+      address.value.map((item) => item.address || item.name || "")
+    )
+    .map((addr) => addr.trim())
+    .filter(Boolean);
+}
 
-  // 2. Parse the email MIME structure.
+export async function parseEmlFile(filePath: string): Promise<ParsedEmail> {
+  const emlBuffer = await readFile(filePath);
   const parsed = await simpleParser(emlBuffer);
 
-  // 3. Convert parsed email data into our application format.
+  const attachments: ParsedEmailAttachment[] = parsed.attachments.map(
+    (attachment, index) => ({
+      attachmentIndex: index,
+      filename: attachment.filename,
+      contentType: attachment.contentType,
+      contentDisposition: attachment.contentDisposition,
+      contentId: attachment.cid,
+      size: attachment.size,
+      content: attachment.content,
+    })
+  );
+
+  const mimeStructure: ParsedMimeStructure = {
+    topLevelHeaders: Array.from(parsed.headers.keys()),
+    hasTextBody: Boolean(parsed.text),
+    hasHtmlBody: Boolean(parsed.html),
+    attachmentCount: attachments.length,
+    attachments: attachments.map((att) => ({
+      attachmentIndex: att.attachmentIndex,
+      filename: att.filename ?? null,
+      contentType: att.contentType,
+      contentDisposition: att.contentDisposition ?? null,
+      contentId: att.contentId ?? null,
+      size: att.size,
+    })),
+  };
+
   return {
     messageId: parsed.messageId,
     from: parsed.from?.text,
-    to: parsed.to
-      ? (Array.isArray(parsed.to) ? parsed.to : [parsed.to])
-          .flatMap((address) => address.value.map((item) => item.address ?? ""))
-          .filter(Boolean)
-      : [],
-    cc: parsed.cc
-      ? (Array.isArray(parsed.cc) ? parsed.cc : [parsed.cc])
-          .flatMap((address) => address.value.map((item) => item.address ?? ""))
-          .filter(Boolean)
-      : [],
+    to: extractAddresses(parsed.to),
+    cc: extractAddresses(parsed.cc),
+    bcc: extractAddresses(parsed.bcc),
     subject: parsed.subject,
     date: parsed.date,
     text: parsed.text,
     html: parsed.html,
-    attachments: parsed.attachments.map((attachment) => ({
-      filename: attachment.filename,
-      contentType: attachment.contentType,
-      size: attachment.size,
-      content: attachment.content,
-    })),
+    mimeStructure,
+    attachments,
   };
 }

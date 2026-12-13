@@ -67,20 +67,25 @@ def extract_page_images(
             hash_cache[sha256] = storage_path
             deduplicated = False
 
+        rot = int(page.rotation or 0) % 360
+        rot_matrix = page.rotation_matrix if rot != 0 else None
         rects = page.get_image_rects(xref)
         if not rects:
             bboxes = [[0.0, 0.0, float(width), float(height)]]
         else:
-            bboxes = [
-                [
-                    round(r.x0 * scale, 1),
-                    round(r.y0 * scale, 1),
-                    round(r.x1 * scale, 1),
-                    round(r.y1 * scale, 1),
-                ]
-                for r in rects
-                if not r.is_empty
-            ]
+            bboxes = []
+            for r in rects:
+                if r.is_empty:
+                    continue
+                display_r = (r * rot_matrix) if rot_matrix is not None else r
+                bboxes.append(
+                    [
+                        round(display_r.x0 * scale, 1),
+                        round(display_r.y0 * scale, 1),
+                        round(display_r.x1 * scale, 1),
+                        round(display_r.y1 * scale, 1),
+                    ]
+                )
 
         for occ_idx, bbox in enumerate(bboxes, start=1):
             image_id = f"p{page_number}_xref{xref}_{occ_idx}"
