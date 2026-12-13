@@ -13,6 +13,8 @@ const MAX_BUFFER_CHARS = 128 * 1024;
 export interface RunPythonDocumentOptions {
   documentId: string;
   pdfPath: string;
+  emailId?: string;
+  attachmentId?: string;
   pages?: string;
   timeoutMs?: number;
 }
@@ -46,6 +48,12 @@ export async function runPythonDocumentExtraction(
     options.documentId,
   ];
 
+  if (options.emailId && options.emailId.trim()) {
+    args.push("--email-id", options.emailId.trim());
+  }
+  if (options.attachmentId && options.attachmentId.trim()) {
+    args.push("--attachment-id", options.attachmentId.trim());
+  }
   if (options.pages && options.pages.trim()) {
     args.push("--pages", options.pages.trim());
   }

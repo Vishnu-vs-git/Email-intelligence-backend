@@ -528,9 +528,16 @@ export async function processApprovedAttachmentDocument(
   });
 
   try {
+    const attOrigin = await prisma.attachment.findUnique({
+      where: { id: attachmentId },
+      select: { emailId: true },
+    });
+
     const extraction = await runPythonDocumentExtraction({
       documentId: doc.id,
       pdfPath: doc.storageUrl,
+      emailId: attOrigin?.emailId,
+      attachmentId,
       pages: options.pages,
     });
 

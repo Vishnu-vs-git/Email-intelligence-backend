@@ -16,7 +16,10 @@ if str(DOC_PROC_DIR) not in sys.path:
     sys.path.insert(0, str(DOC_PROC_DIR))
 
 from reconstruction.document_reconstructor import process_pdf_document  # noqa: E402
-from reconstruction.semantic_chunker import chunk_reconstructed_document  # noqa: E402
+from reconstruction.semantic_chunker import (  # noqa: E402
+    chunk_reconstructed_document,
+    validate_chunks,
+)
 
 
 def _parse_pages_arg(pages_arg: str | None) -> list[int] | None:
@@ -42,14 +45,18 @@ def run_document_pipeline(
     *,
     output_dir: str | Path,
     document_id: str | None = None,
+    email_id: str | None = None,
+    attachment_id: str | None = None,
     pages: list[int] | None = None,
     include_chunks: bool = True,
 ) -> dict[str, Any]:
-    """Execute full PDF processing and optionally attach semantic chunks."""
+    """Execute full PDF processing and optionally attach validated semantic chunks."""
     reconstructed = process_pdf_document(
         pdf_path,
         output_dir=output_dir,
         document_id=document_id,
+        email_id=email_id,
+        attachment_id=attachment_id,
         pages=pages,
     )
     chunks = (
@@ -57,6 +64,18 @@ def run_document_pipeline(
         if include_chunks
         else []
     )
+    validation = validate_chunks(chunks, expected_document_id=document_id) if chunks else {
+        "total_chunks": 0,
+        "valid_chunks": 0,
+        "flagged_chunks": 0,
+        "warning_count": 0,
+        "counts_by_code": {},
+        "warnings": [],
+    }
+    if chunks:
+        non_empty = [c for c in chunks if str(c.get("content") or "").strip()]
+        if len(non_empty) != len(chunks):
+            chunks = non_empty
     reconstructed["chunks"] = chunks
     reconstructed["chunk_summary"] = {
         "total_chunks": len(chunks),
@@ -64,7 +83,17 @@ def run_document_pipeline(
             ctype: sum(1 for c in chunks if c["content_type"] == ctype)
             for ctype in sorted({c["content_type"] for c in chunks})
         },
+        "validation": {
+            "valid_chunks": validation["valid_chunks"],
+            "flagged_chunks": validation["flagged_chunks"],
+            "warning_count": validation["warning_count"],
+            "counts_by_code": validation["counts_by_code"],
+        },
     }
+    if validation["warnings"]:
+        reconstructed.setdefault("warnings", []).append(
+            f"Chunk validation flagged {validation['warning_count']} warning(s): {validation['counts_by_code']}"
+        )
     return reconstructed
 
 
@@ -89,6 +118,16 @@ def main() -> None:
         help="Optional database Document UUID attached to chunks and metadata.",
     )
     parser.add_argument(
+        "--email-id",
+        default=None,
+        help="Optional originating Email UUID propagated into chunk provenance.",
+    )
+    parser.add_argument(
+        "--attachment-id",
+        default=None,
+        help="Optional originating Attachment UUID propagated into chunk provenance.",
+    )
+    parser.add_argument(
         "--pages",
         default=None,
         help="Optional 1-based page list or ranges, e.g. '1,5,143-145'.",
@@ -105,6 +144,8 @@ def main() -> None:
         args.pdf,
         output_dir=args.output_dir,
         document_id=args.document_id,
+        email_id=args.email_id,
+        attachment_id=args.attachment_id,
         pages=parsed_pages,
         include_chunks=not args.no_chunks,
     )

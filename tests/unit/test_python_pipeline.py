@@ -79,10 +79,15 @@ class TestPythonDocumentPipeline(unittest.TestCase):
             chart_chunks = [c for c in chunks if c["content_type"] == "CHART"]
             nar_chunks = [c for c in chunks if c["content_type"] == "NARRATIVE"]
 
-            self.assertEqual(len(table_chunks), 2)
+            self.assertGreaterEqual(len(table_chunks), 2)
+            covered_rows = []
             for tc in table_chunks:
                 self.assertIn("Headers:", tc["content"])
                 self.assertIn("Financial Table", tc["content"])
+                self.assertLessEqual(len(tc["content"]), 4200)
+                start_r, end_r = tc["metadata"]["row_range"]
+                covered_rows.extend(range(start_r, end_r + 1))
+            self.assertEqual(covered_rows, list(range(1, 34)))
             self.assertEqual(len(chart_chunks), 1)
             self.assertIn("Figure 3", chart_chunks[0]["content"])
             self.assertGreaterEqual(len(nar_chunks), 1)

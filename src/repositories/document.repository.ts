@@ -79,6 +79,8 @@ export interface PythonExtractionPage {
 export interface PythonExtractionOutput {
   document_metadata: {
     document_id?: string | null;
+    email_id?: string | null;
+    attachment_id?: string | null;
     file_name: string;
     file_path: string;
     file_sha256: string;
@@ -732,13 +734,21 @@ export async function persistDocumentExtraction(
       upsertedChunks += 1;
     }
 
-    if (chunkIndexes.length > 0) {
-      await prisma.documentChunk.deleteMany({
-        where: {
-          documentPageId: pageRecord.id,
-          chunkIndex: { notIn: chunkIndexes },
-        },
-      });
+    if (page.status === "COMPLETED") {
+      if (chunkIndexes.length > 0) {
+        await prisma.documentChunk.deleteMany({
+          where: {
+            documentPageId: pageRecord.id,
+            chunkIndex: { notIn: chunkIndexes },
+          },
+        });
+      } else {
+        await prisma.documentChunk.deleteMany({
+          where: {
+            documentPageId: pageRecord.id,
+          },
+        });
+      }
     }
   }
 

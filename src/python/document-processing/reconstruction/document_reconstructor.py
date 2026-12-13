@@ -269,6 +269,8 @@ def process_pdf_document(
     *,
     output_dir: str | Path,
     document_id: str | None = None,
+    email_id: str | None = None,
+    attachment_id: str | None = None,
     pages: Sequence[int] | None = None,
     dpi: int = RENDER_DPI,
     keep_rendered_pages: bool = False,
@@ -721,21 +723,27 @@ def process_pdf_document(
             except OSError:
                 pass
 
+        doc_meta: dict[str, Any] = {
+            "document_id": document_id,
+            "file_name": resolved_pdf.name,
+            "file_path": str(resolved_pdf),
+            "file_sha256": doc_sha256,
+            "total_pages": total_pages,
+            "processed_pages": sum(
+                1 for p in reconstructed_pages if p["status"] == "COMPLETED"
+            ),
+            "failed_pages": sum(
+                1 for p in reconstructed_pages if p["status"] == "FAILED"
+            ),
+            "pdf_metadata": dict(doc.metadata or {}),
+        }
+        if email_id is not None:
+            doc_meta["email_id"] = email_id
+        if attachment_id is not None:
+            doc_meta["attachment_id"] = attachment_id
+
         return {
-            "document_metadata": {
-                "document_id": document_id,
-                "file_name": resolved_pdf.name,
-                "file_path": str(resolved_pdf),
-                "file_sha256": doc_sha256,
-                "total_pages": total_pages,
-                "processed_pages": sum(
-                    1 for p in reconstructed_pages if p["status"] == "COMPLETED"
-                ),
-                "failed_pages": sum(
-                    1 for p in reconstructed_pages if p["status"] == "FAILED"
-                ),
-                "pdf_metadata": dict(doc.metadata or {}),
-            },
+            "document_metadata": doc_meta,
             "heading_hierarchy": heading_hierarchy,
             "pages": reconstructed_pages,
             "tables": all_tables,
