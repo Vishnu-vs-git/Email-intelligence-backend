@@ -5,8 +5,10 @@ import {
   generatePendingEmbeddingsForDocument,
 } from "../../services/document/document-processing.service.js";
 import {
+  isFinalJobAttempt,
   markJobCompleted,
   markJobFailed,
+  markJobRetryPending,
   markJobRunning,
 } from "../../repositories/processing.repository.js";
 
@@ -23,7 +25,11 @@ export async function processEmbeddingJob(job: Job<EmbeddingJobData>) {
       throw error;
     }
     const msg = error instanceof Error ? error.message : String(error);
-    await markJobFailed(idempotencyKey, msg);
+    if (isFinalJobAttempt(job)) {
+      await markJobFailed(idempotencyKey, msg);
+    } else {
+      await markJobRetryPending(idempotencyKey, msg);
+    }
     throw error;
   }
 }

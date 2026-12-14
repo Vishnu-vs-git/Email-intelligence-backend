@@ -4,6 +4,7 @@ import {
   DEFAULT_GENERATION_MODEL,
   generateContentWithRetry,
 } from "../../config/gemini.js";
+import { ApiError } from "../../utils/api-error.js";
 import {
   decimalsEqual,
   evaluateAndVerifyCalculations,
@@ -149,6 +150,22 @@ export function findUngroundedFinancialNumbers(
   ).ungroundedFigures;
 }
 
+export function extractInlineCitationIds(answerText: string): string[] {
+  const found: string[] = [];
+  const bracketRe = /\[(S\d+(?:\s*,\s*S\d+)*)\]/gi;
+  let match: RegExpExecArray | null;
+  while ((match = bracketRe.exec(answerText)) !== null) {
+    const parts = match[1].split(",");
+    for (const part of parts) {
+      const normalized = part.trim().toUpperCase();
+      if (/^S\d+$/.test(normalized) && !found.includes(normalized)) {
+        found.push(normalized);
+      }
+    }
+  }
+  return found;
+}
+
 export function validateCitations(
   generatedAnswer: GeneratedAnswer,
   context: BuiltContext
@@ -162,7 +179,7 @@ export function validateCitations(
 
   const seenSources = new Set<string>();
 
-  return generatedAnswer.sources.every((source) => {
+  const sourcesMatchContext = generatedAnswer.sources.every((source) => {
     const sourceKey = source.sourceId;
 
     if (seenSources.has(sourceKey)) {
@@ -180,6 +197,20 @@ export function validateCitations(
       );
     });
   });
+
+  if (!sourcesMatchContext) {
+    return false;
+  }
+
+  const inlineCitedIds = extractInlineCitationIds(generatedAnswer.answer ?? "");
+  if (inlineCitedIds.length === 0) {
+    return false;
+  }
+
+  const trustedSourceIds = new Set(context.sources.map((s) => s.sourceId));
+  return inlineCitedIds.every(
+    (citedId) => trustedSourceIds.has(citedId) && seenSources.has(citedId)
+  );
 }
 
 export async function verifyAnswerEvidence(
@@ -247,12 +278,23 @@ Return ONLY valid JSON:
 }
 `;
 
-  const response = await generateContentWithRetry({
-    model: GENERATION_MODEL,
-    contents: prompt,
-    responseMimeType: "application/json",
-    label: "Gemini verification",
-  });
+  let response: Awaited<ReturnType<typeof generateContentWithRetry>>;
+  try {
+    response = await generateContentWithRetry({
+      model: GENERATION_MODEL,
+      contents: prompt,
+      responseMimeType: "application/json",
+      label: "Gemini verification",
+    });
+  } catch (error) {
+    if (error instanceof ApiError && [429, 503].includes(error.statusCode)) {
+      return {
+        isSupported: false,
+        explanation: `Semantic evidence verification unavailable (${error.message}); deterministic citation and numerical checks executed.`,
+      };
+    }
+    throw error;
+  }
 
   const responseText = response.text?.trim();
 

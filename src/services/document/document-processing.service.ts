@@ -510,6 +510,49 @@ export async function processApprovedAttachmentDocument(
     await linkOrCreateDocumentForAttachment(attachmentId);
 
   if (!createdNew && doc.status === "COMPLETED" && !options.pages) {
+    if (!options.skipEmbeddings) {
+      const pendingChunkCount = await prisma.documentChunk.count({
+        where: {
+          documentPage: { documentId: doc.id },
+          embeddingStatus: { in: ["PENDING", "FAILED", "PROCESSING"] },
+        },
+      });
+      if (pendingChunkCount > 0) {
+        try {
+          const embeddingResult = await generatePendingEmbeddingsForDocument(
+            doc.id
+          );
+          if (doc.processingError) {
+            await prisma.document.update({
+              where: { id: doc.id },
+              data: { processingError: null },
+            });
+          }
+          return {
+            documentId: doc.id,
+            status: doc.status,
+            originalName: doc.originalName,
+            deduplicated: true,
+            extractionSkipped: true,
+            embeddings: embeddingResult,
+          };
+        } catch (embedError) {
+          const embedMsg =
+            embedError instanceof Error
+              ? embedError.message
+              : "Unknown embedding retry failure";
+          await prisma.document.update({
+            where: { id: doc.id },
+            data: {
+              // Keep extraction status COMPLETED so retries skip Python extraction.
+              processingError: `Embedding retry pending: ${embedMsg}`,
+            },
+          });
+          throw embedError;
+        }
+      }
+    }
+
     return {
       documentId: doc.id,
       status: doc.status,
@@ -527,6 +570,7 @@ export async function processApprovedAttachmentDocument(
     },
   });
 
+  let persisted: Awaited<ReturnType<typeof persistDocumentExtraction>>;
   try {
     const attOrigin = await prisma.attachment.findUnique({
       where: { id: attachmentId },
@@ -541,18 +585,7 @@ export async function processApprovedAttachmentDocument(
       pages: options.pages,
     });
 
-    const persisted = await persistDocumentExtraction(doc.id, extraction);
-
-    const embeddingResult = options.skipEmbeddings
-      ? { generated: 0, failed: 0, skipped: 0 }
-      : await generatePendingEmbeddingsForDocument(doc.id);
-
-    return {
-      ...persisted,
-      originalName: doc.originalName,
-      deduplicated: false,
-      embeddings: embeddingResult,
-    };
+    persisted = await persistDocumentExtraction(doc.id, extraction);
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Unknown document processing failure";
@@ -565,6 +598,40 @@ export async function processApprovedAttachmentDocument(
     });
     throw error;
   }
+
+  let embeddingResult:
+    | Awaited<ReturnType<typeof generatePendingEmbeddingsForDocument>>
+    | { generated: number; failed: number; skipped: number } = {
+    generated: 0,
+    failed: 0,
+    skipped: 0,
+  };
+
+  if (!options.skipEmbeddings) {
+    try {
+      embeddingResult = await generatePendingEmbeddingsForDocument(doc.id);
+    } catch (embedError) {
+      const embedMsg =
+        embedError instanceof Error
+          ? embedError.message
+          : "Unknown embedding generation failure";
+      await prisma.document.update({
+        where: { id: doc.id },
+        data: {
+          // Extraction succeeded; keep persisted.status intact so retries do not re-run OCR/PDF extraction.
+          processingError: `Embedding generation failed (extraction preserved): ${embedMsg}`,
+        },
+      });
+      throw embedError;
+    }
+  }
+
+  return {
+    ...persisted,
+    originalName: doc.originalName,
+    deduplicated: false,
+    embeddings: embeddingResult,
+  };
 }
 
 export async function processEmailEndToEnd(

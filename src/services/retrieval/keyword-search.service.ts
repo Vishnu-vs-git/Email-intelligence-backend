@@ -11,6 +11,8 @@ export interface KeywordSearchResult {
   pageNumber: number;
   documentId: string;
   documentName: string;
+  tableId?: string | null;
+  tableType?: string | null;
 }
 
 export async function searchKeywordChunks(
@@ -26,6 +28,8 @@ export async function searchKeywordChunks(
     throw new Error("Limit must be an integer between 1 and 100");
   }
 
+  const tenantId = filters?.tenantId ?? null;
+  const ownerId = filters?.ownerId ?? null;
   const docId = filters?.documentId ?? null;
   const contentType = filters?.contentType ?? null;
   const pageNum = filters?.pageNumber ?? null;
@@ -38,6 +42,8 @@ export async function searchKeywordChunks(
       dc."contentType",
       dc."headingContext",
       dc."confidence",
+      dc."metadata"->>'table_id' AS "tableId",
+      dc."metadata"->>'table_type' AS "tableType",
       (
         ts_rank(
           to_tsvector('english', coalesce(dc."headingContext", '') || ' ' || dc."content"),
@@ -62,6 +68,8 @@ export async function searchKeywordChunks(
         OR to_tsvector('simple', coalesce(dc."headingContext", '') || ' ' || dc."content")
           @@ plainto_tsquery('simple', ${query})
       )
+      AND (${tenantId}::text IS NULL OR d."tenantId" = ${tenantId}::text)
+      AND (${ownerId}::text IS NULL OR d."ownerId" = ${ownerId}::text)
       AND (${docId}::uuid IS NULL OR d."id" = ${docId}::uuid)
       AND (${contentType}::text IS NULL OR dc."contentType" = ${contentType}::text)
       AND (${pageNum}::int IS NULL OR dp."pageNumber" = ${pageNum}::int)

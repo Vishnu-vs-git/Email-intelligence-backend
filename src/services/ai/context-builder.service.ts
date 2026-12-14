@@ -7,6 +7,8 @@ export interface ContextSource {
   pageNumber: number;
   relevanceScore: number;
   contentType?: string;
+  tableId?: string | null;
+  tableType?: string | null;
   headingContext?: string | null;
   confidence?: number | null;
   snippet?: string;
@@ -20,6 +22,16 @@ export interface BuiltContext {
 
 const DEFAULT_MAX_CHUNKS = 5;
 const MAX_CHUNKS = 20;
+
+function detectTableCategory(chunk: RerankedResult): "financial" | "non_financial" | null {
+  if ((chunk.contentType ?? "NARRATIVE") !== "FINANCIAL_TABLE") {
+    return null;
+  }
+  if (chunk.tableType === "non_financial" || /^\[Table\s*\|/i.test(chunk.content.trim())) {
+    return "non_financial";
+  }
+  return "financial";
+}
 
 export function buildContext(
   chunks: RerankedResult[],
@@ -49,6 +61,8 @@ export function buildContext(
     pageNumber: chunk.pageNumber,
     relevanceScore: chunk.relevanceScore,
     contentType: chunk.contentType ?? "NARRATIVE",
+    tableId: chunk.tableId ?? null,
+    tableType: detectTableCategory(chunk),
     headingContext: chunk.headingContext ?? null,
     confidence: chunk.confidence ?? null,
     snippet: chunk.content.slice(0, 260).replace(/\s+/g, " ").trim(),
@@ -58,6 +72,14 @@ export function buildContext(
     .map((chunk, index) => {
       const sourceId = `S${index + 1}`;
       const cType = chunk.contentType ?? "NARRATIVE";
+      const tableCategory = detectTableCategory(chunk);
+      const tableMeta =
+        tableCategory === "non_financial"
+          ? `\nTable Category: GENERAL_NON_FINANCIAL_TABLE (general tabular data; do not treat values as financial balances)`
+          : tableCategory === "financial"
+            ? `\nTable Category: FINANCIAL_TABLE`
+            : "";
+      const tableIdLine = chunk.tableId ? `\nTable ID: ${chunk.tableId}` : "";
       const heading = chunk.headingContext ? `\nSection/Reference: ${chunk.headingContext}` : "";
       const conf =
         chunk.confidence !== null && chunk.confidence !== undefined
@@ -68,7 +90,7 @@ export function buildContext(
 <source id="${sourceId}">
 Document: ${chunk.documentName}
 Page: ${chunk.pageNumber}
-Content Type: ${cType}${heading}${conf}
+Content Type: ${cType}${tableMeta}${tableIdLine}${heading}${conf}
 Relevance Score: ${chunk.relevanceScore}
 
 Content:

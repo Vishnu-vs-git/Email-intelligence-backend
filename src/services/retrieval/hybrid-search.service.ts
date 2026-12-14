@@ -102,6 +102,7 @@ export interface HybridSearchResult {
   keywordRank?: number;
   documentPageId?: string;
   tableId?: string | null;
+  tableType?: string | null;
   matchedMetrics?: string[];
   expansionSource?: "sibling_table" | "metric_keyword";
 }
@@ -110,6 +111,7 @@ export interface TableChunkWithContext {
   id: string;
   documentPageId: string;
   tableId: string | null;
+  tableType?: string | null;
   content: string;
   contentType: string;
   headingContext: string | null;
@@ -248,6 +250,8 @@ async function defaultFetchSiblingTableChunks(
 ): Promise<TableChunkWithContext[]> {
   if (seedChunkIds.length === 0) return [];
 
+  const tenantId = filters?.tenantId ?? null;
+  const ownerId = filters?.ownerId ?? null;
   const docId = filters?.documentId ?? null;
   const contentType = filters?.contentType ?? null;
   const pageNum = filters?.pageNumber ?? null;
@@ -266,6 +270,7 @@ async function defaultFetchSiblingTableChunks(
       sib."id"::text AS "id",
       sib."documentPageId"::text AS "documentPageId",
       sib."metadata"->>'table_id' AS "tableId",
+      sib."metadata"->>'table_type' AS "tableType",
       sib."content",
       sib."contentType",
       sib."headingContext",
@@ -283,12 +288,24 @@ async function defaultFetchSiblingTableChunks(
       ON dp."documentId" = d."id"
     WHERE sib."contentType" = 'FINANCIAL_TABLE'
       AND NOT (sib."id" = ANY(${seedChunkIds}::uuid[]))
+      AND (${tenantId}::text IS NULL OR d."tenantId" = ${tenantId}::text)
+      AND (${ownerId}::text IS NULL OR d."ownerId" = ${ownerId}::text)
       AND (${docId}::uuid IS NULL OR d."id" = ${docId}::uuid)
       AND (${contentType}::text IS NULL OR sib."contentType" = ${contentType}::text)
       AND (${pageNum}::int IS NULL OR dp."pageNumber" = ${pageNum}::int)
     ORDER BY dp."pageNumber" ASC, sib."chunkIndex" ASC
     LIMIT 12
   `;
+}
+
+function isNonFinancialTableCandidate(candidate: {
+  content: string;
+  tableType?: string | null;
+}): boolean {
+  if (candidate.tableType === "non_financial") {
+    return true;
+  }
+  return /^\[Table\s*\|/i.test(candidate.content.trim());
 }
 
 export async function hybridSearch(
@@ -345,6 +362,8 @@ export async function hybridSearch(
       pageNumber: result.pageNumber,
       documentId: result.documentId,
       documentName: result.documentName,
+      tableId: result.tableId ?? null,
+      tableType: result.tableType ?? null,
       rrfScore: 1 / (RRF_K + rank) + computeContentBoost(result.contentType),
       vectorRank: rank,
     });
@@ -367,6 +386,8 @@ export async function hybridSearch(
         pageNumber: result.pageNumber,
         documentId: result.documentId,
         documentName: result.documentName,
+        tableId: result.tableId ?? null,
+        tableType: result.tableType ?? null,
         rrfScore: 1 / (RRF_K + rank) + computeContentBoost(result.contentType),
         keywordRank: rank,
       });
@@ -438,6 +459,7 @@ export async function hybridSearch(
           documentName: sib.documentName,
           documentPageId: sib.documentPageId,
           tableId: sib.tableId,
+          tableType: sib.tableType ?? null,
           matchedMetrics: sibHits,
           expansionSource: "sibling_table",
           // Inherit parent table rank minus a tiny epsilon so complementary slices stay paired
@@ -488,6 +510,8 @@ export async function hybridSearch(
               pageNumber: res.pageNumber,
               documentId: res.documentId,
               documentName: res.documentName,
+              tableId: res.tableId ?? null,
+              tableType: res.tableType ?? null,
               matchedMetrics: matched,
               expansionSource: "metric_keyword",
               rrfScore: metricRankScore,
@@ -506,6 +530,98 @@ export async function hybridSearch(
       item.matchedMetrics = metricHits;
       if (item.contentType === "FINANCIAL_TABLE" && metricHits.length > 0) {
         item.rrfScore += 0.005 * metricHits.length;
+      }
+    }
+  } else if (requestedMetrics.length === 1) {
+    // Single-metric recovery: if vector+keyword candidates missed the requested metric inside a split table,
+    // fetch via targeted keyword search without changing sibling expansion rules.
+    const singleMetric = requestedMetrics[0];
+    const alreadyCovered = Array.from(resultMap.values()).some(
+      (item) =>
+        item.contentType === "FINANCIAL_TABLE" &&
+        matchMetricsInChunkContent(item.content, [singleMetric]).length > 0
+    );
+    if (!alreadyCovered) {
+      const { yearHint, entityHint } = extractQueryPeriodAndEntityHints(query);
+      const metricHits = await runKeywordSearch(singleMetric.keywordQuery, 4, {
+        ...filters,
+        contentType: filters?.contentType ?? "FINANCIAL_TABLE",
+      });
+      metricHits.forEach((res, idx) => {
+        if (!matchesQueryQualifiers(res.content, yearHint, entityHint)) {
+          return;
+        }
+        const matched = matchMetricsInChunkContent(res.content, [singleMetric]);
+        if (matched.length === 0) {
+          return;
+        }
+        const metricRankScore = 1 / (RRF_K + idx + 1) + 0.004;
+        const existing = resultMap.get(res.id);
+        if (existing) {
+          existing.rrfScore = Math.max(existing.rrfScore, metricRankScore);
+          existing.matchedMetrics = matched;
+        } else {
+          resultMap.set(res.id, {
+            id: res.id,
+            content: res.content,
+            contentType: res.contentType,
+            headingContext: res.headingContext,
+            confidence: res.confidence,
+            pageNumber: res.pageNumber,
+            documentId: res.documentId,
+            documentName: res.documentName,
+            tableId: res.tableId ?? null,
+            tableType: res.tableType ?? null,
+            matchedMetrics: matched,
+            expansionSource: "metric_keyword",
+            rrfScore: metricRankScore,
+            keywordRank: idx + 1,
+          });
+        }
+      });
+    }
+  } else {
+    // General table or non-financial table queries: expand remaining slices of the same page table_id.
+    const isGeneralTableQuery =
+      /\b(table|schedule|rows?|breakdown|inventory|summary|list|matrix|values)\b/i.test(
+        query
+      );
+    const topTableSeeds = Array.from(resultMap.values())
+      .filter((r) => r.contentType === "FINANCIAL_TABLE")
+      .sort((a, b) => b.rrfScore - a.rrfScore)
+      .slice(0, 3);
+    const seedsToExpand = topTableSeeds.filter(
+      (seed) => isNonFinancialTableCandidate(seed) || isGeneralTableQuery
+    );
+    if (seedsToExpand.length > 0) {
+      const siblings = await fetchSiblings(
+        seedsToExpand.map((s) => s.id),
+        filters
+      );
+      for (const sib of siblings) {
+        if (resultMap.has(sib.id)) continue;
+        const parentSeed = seedsToExpand.find(
+          (s) =>
+            s.documentId === sib.documentId &&
+            s.pageNumber === sib.pageNumber &&
+            (!s.tableId || !sib.tableId || s.tableId === sib.tableId)
+        );
+        if (!parentSeed) continue;
+        resultMap.set(sib.id, {
+          id: sib.id,
+          content: sib.content,
+          contentType: sib.contentType,
+          headingContext: sib.headingContext,
+          confidence: sib.confidence,
+          pageNumber: sib.pageNumber,
+          documentId: sib.documentId,
+          documentName: sib.documentName,
+          documentPageId: sib.documentPageId,
+          tableId: sib.tableId,
+          tableType: sib.tableType ?? null,
+          expansionSource: "sibling_table",
+          rrfScore: Math.max(parentSeed.rrfScore - 0.0002, 1 / (RRF_K + 2)),
+        });
       }
     }
   }

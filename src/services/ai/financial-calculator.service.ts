@@ -38,6 +38,7 @@ export interface EvidenceCellRecord {
   columnLabel: string;
   rawValue: string;
   parsed: ParsedFinancialNumber | null;
+  isEmpty: boolean;
   isMissing: boolean;
   isDash: boolean;
   period: string | null;
@@ -548,17 +549,30 @@ export function parseRetrievedSourceBlocks(contextText: string): ParsedSourceBlo
         const columnLabel = seg.slice(0, eqIdx).trim();
         const rawValue = seg.slice(eqIdx + 1).trim();
 
+        const isEmpty = rawValue === "[EMPTY]";
         const isMissing = rawValue === "[MISSING]" || rawValue === "";
         const isDash = rawValue === "—" || rawValue === "-" || rawValue === "--";
 
         let parsed: ParsedFinancialNumber | null = null;
-        if (!isMissing && !isDash) {
+        if (!isEmpty && !isMissing && !isDash) {
           const extracted = extractFinancialNumbers(rawValue);
           if (extracted.length === 1) {
             parsed = {
               ...extracted[0],
               currency: extracted[0].currency ?? headerCurrency,
               unit: extracted[0].unit ?? headerUnit,
+            };
+          } else if (/^[+-]?0(?:\.0+)?$/.test(rawValue)) {
+            parsed = {
+              rawToken: rawValue,
+              reportToken: rawValue,
+              decimal: { coefficient: 0n, scale: 0 },
+              isNegative: false,
+              hasAccountingParens: false,
+              currency: headerCurrency,
+              unit: headerUnit,
+              startIndex: 0,
+              endIndex: rawValue.length,
             };
           }
         }
@@ -574,6 +588,7 @@ export function parseRetrievedSourceBlocks(contextText: string): ParsedSourceBlo
           columnLabel,
           rawValue,
           parsed,
+          isEmpty,
           isMissing,
           isDash,
           period,
@@ -685,6 +700,11 @@ function matchCellInSourceBlock(
   }
 
   const cell = filtered[0];
+  if (cell.isEmpty) {
+    throw new Error(
+      `Operand "${spec.rowLabel}" in ${spec.sourceId} (${cell.columnLabel}) is an empty cell "[EMPTY]" and cannot be treated as zero or numeric`
+    );
+  }
   if (cell.isMissing || cell.isDash || !cell.parsed) {
     throw new Error(
       `Operand "${spec.rowLabel}" in ${spec.sourceId} (${cell.columnLabel}) has missing or non-numeric value "${cell.rawValue}"`
@@ -930,6 +950,8 @@ export function evaluateAndVerifyCalculations(
  */
 export interface StructuredTableCellValue {
   text: string | null;
+  status?: string;
+  is_empty?: boolean;
   is_missing?: boolean;
   is_dash?: boolean;
 }
@@ -971,11 +993,13 @@ export function calculateFromTableRows(params: {
         .map((lbl, idx) => {
           const cell = r.cells[String(idx + 1)];
           const val =
-            cell?.is_missing || cell?.text === null || cell?.text === undefined
-              ? "[MISSING]"
-              : cell.is_dash
-                ? "—"
-                : cell.text;
+            cell?.is_empty || cell?.status === "EMPTY" || cell?.text === "[EMPTY]"
+              ? "[EMPTY]"
+              : cell?.is_missing || cell?.text === null || cell?.text === undefined
+                ? "[MISSING]"
+                : cell.is_dash
+                  ? "—"
+                  : cell.text;
           return `${lbl}=${val}`;
         })
         .join(" | ");
