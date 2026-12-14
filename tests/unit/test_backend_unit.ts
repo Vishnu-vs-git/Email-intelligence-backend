@@ -212,7 +212,9 @@ test("mocked Gemini reranking, answer generation, and verification pipeline", as
 
     const ctx = buildContext(reranked, 5);
     const gen = await generateAnswer("What were total assets?", ctx);
-    const verified = await verifyAnswer("What were total assets?", gen, ctx);
+    const verified = await verifyAnswer("What were total assets?", gen, ctx, {
+      provider: "gemini",
+    });
     assert.equal(verified.isVerified, true);
     assert.equal(verified.isCitationValid, true);
     assert.deepEqual(verified.verificationErrors, []);

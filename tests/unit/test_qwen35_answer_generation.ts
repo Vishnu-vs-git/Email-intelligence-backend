@@ -2,9 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULT_QWEN35_MODEL,
+  generateAnswerWithLocalQwen35,
   generateAnswerWithQwen35,
+  verifyEvidenceWithQwen35,
 } from "../../src/services/ai/ollama-qwen35-answer-generation.test-service.js";
 import { OllamaAnswerValidationError } from "../../src/services/ai/ollama-answer-generation.test-service.js";
+import { answerQuestion, resolveAnswerProvider } from "../../src/services/ai/question-answering.service.js";
+import {
+  resolveVerificationProvider,
+  verifyAnswer,
+} from "../../src/services/ai/answer-verification.service.js";
+import geminiProxy from "../../src/config/gemini.js";
+import { ApiError } from "../../src/utils/api-error.js";
 import type { BuiltContext } from "../../src/services/ai/context-builder.service.js";
 
 function makeSampleContext(): BuiltContext {
@@ -208,4 +217,368 @@ test("generateAnswerWithQwen35 short-circuits empty context without calling Olla
   assert.equal(called, false);
   assert.equal(result.insufficientEvidence, true);
   assert.deepEqual(result.citations, []);
+});
+
+test("resolveAnswerProvider defaults to ollama and supports switching to gemini", () => {
+  const prev = process.env.ANSWER_PROVIDER;
+  try {
+    delete process.env.ANSWER_PROVIDER;
+    assert.equal(resolveAnswerProvider(), "ollama");
+    process.env.ANSWER_PROVIDER = "gemini";
+    assert.equal(resolveAnswerProvider(), "gemini");
+    process.env.ANSWER_PROVIDER = "ollama";
+    assert.equal(resolveAnswerProvider(), "ollama");
+    assert.equal(resolveAnswerProvider("gemini"), "gemini");
+    process.env.ANSWER_PROVIDER = "invalid_provider";
+    assert.throws(() => resolveAnswerProvider(), /Unsupported ANSWER_PROVIDER/);
+  } finally {
+    if (prev === undefined) delete process.env.ANSWER_PROVIDER;
+    else process.env.ANSWER_PROVIDER = prev;
+  }
+});
+
+test("generateAnswerWithLocalQwen35 sets think=false, stream=false, never exposes thinking, and routes invalid citations through verifyAnswer", async () => {
+  const context = makeSampleContext();
+  let capturedBody: Record<string, unknown> | null = null;
+
+  const mockFetchInvalidCite: typeof fetch = async (_url, init) => {
+    capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(
+      JSON.stringify({
+        model: "qwen3.5:4b",
+        message: {
+          role: "assistant",
+          thinking: "INTERNAL HIDDEN CHAIN OF THOUGHT",
+          content: JSON.stringify({
+            answer: "Total assets were £28,873m [S99].",
+            citations: ["S99"],
+            insufficientEvidence: false,
+            calculations: [],
+          }),
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  process.env.GEMINI_API_KEY ||= "mock-unit-key";
+  const geminiModels = geminiProxy.models as unknown as {
+    generateContent: (...args: unknown[]) => Promise<{ text: string }>;
+  };
+  const origGen = geminiModels.generateContent;
+  geminiModels.generateContent = async () => {
+    const err = new Error("quota exceeded") as Error & { status?: number };
+    err.status = 429;
+    throw err;
+  };
+
+  const prevAnsProv = process.env.ANSWER_PROVIDER;
+  process.env.ANSWER_PROVIDER = "ollama";
+  try {
+    const qaRes = await answerQuestion("What were total assets?", {
+      deps: {
+        hybridSearch: async () => [
+          {
+            id: "c1",
+            content: context.sources[0].snippet,
+            contentType: "FINANCIAL_TABLE",
+            headingContext: "Consolidated Statement of Financial Position",
+            confidence: 92,
+            pageNumber: 144,
+            documentId: "f292a509-2189-4166-8320-660ba9e46a6d",
+            documentName: "Financial.pdf",
+            rrfScore: 0.05,
+          },
+        ],
+        rerankChunks: async () => {
+          throw new ApiError(429, "Gemini quota exceeded.");
+        },
+        generateOllamaAnswer: (q, ctx) =>
+          generateAnswerWithLocalQwen35(q, ctx, { fetchFn: mockFetchInvalidCite }),
+        verifyAnswer: (q, gen, ctx) => verifyAnswer(q, gen, ctx, { provider: "gemini" }),
+      },
+    });
+
+    assert.equal(capturedBody?.["think"], false);
+    assert.equal(capturedBody?.["stream"], false);
+    assert.equal(qaRes.answerProvider, "ollama");
+    assert.equal(qaRes.answer.includes("INTERNAL HIDDEN"), false);
+    assert.equal(qaRes.isCitationValid, false);
+    assert.equal(qaRes.isVerified, false);
+    assert.equal(qaRes.sources.length, 1);
+  } finally {
+    geminiModels.generateContent = origGen;
+    if (prevAnsProv === undefined) delete process.env.ANSWER_PROVIDER;
+    else process.env.ANSWER_PROVIDER = prevAnsProv;
+  }
+});
+
+test("answerQuestion handles Ollama connection errors, timeouts, missing models (404), and malformed JSON while keeping sources intact", async () => {
+  const prevAnsProv = process.env.ANSWER_PROVIDER;
+  process.env.ANSWER_PROVIDER = "ollama";
+
+  const sampleChunk = {
+    id: "c1",
+    content: "Revenue budget £250,000, travel grant £64,500, reserve £0, bonus [MISSING].",
+    contentType: "FINANCIAL_TABLE",
+    headingContext: "Budget",
+    confidence: 95,
+    pageNumber: 1,
+    documentId: "doc-budget",
+    documentName: "budget.pdf",
+    rrfScore: 0.05,
+  };
+
+  const failureFetchFns: Array<{ label: string; fetchFn: typeof fetch }> = [
+    {
+      label: "connection refused",
+      fetchFn: async () => {
+        throw new TypeError("fetch failed: ECONNREFUSED");
+      },
+    },
+    {
+      label: "timeout",
+      fetchFn: async (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          });
+        }),
+    },
+    {
+      label: "missing model 404",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ error: "model 'qwen3.5:4b' not found" }), { status: 404 }),
+    },
+    {
+      label: "malformed JSON content",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            model: "qwen3.5:4b",
+            message: { role: "assistant", content: "{bad-json" },
+          }),
+          { status: 200 }
+        ),
+    },
+  ];
+
+  try {
+    for (const tc of failureFetchFns) {
+      const res = await answerQuestion("What is the revenue budget?", {
+        deps: {
+          hybridSearch: async () => [sampleChunk],
+          rerankChunks: async () => {
+            throw new ApiError(429, "Gemini quota");
+          },
+          generateOllamaAnswer: (q, ctx) =>
+            generateAnswerWithLocalQwen35(q, ctx, {
+              timeoutMs: 25,
+              fetchFn: tc.fetchFn,
+            }),
+        },
+      });
+      assert.equal(res.generationUnavailable, true, `Expected generationUnavailable on ${tc.label}`);
+      assert.equal(res.answerProvider, "unavailable", `Expected unavailable provider on ${tc.label}`);
+      assert.equal(res.isVerified, false, `Expected unverified on ${tc.label}`);
+      assert.equal(res.isCitationValid, false, `Expected invalid citation flag on ${tc.label}`);
+      assert.equal(res.sources.length, 1, `Expected context.sources preserved on ${tc.label}`);
+    }
+  } finally {
+    if (prevAnsProv === undefined) delete process.env.ANSWER_PROVIDER;
+    else process.env.ANSWER_PROVIDER = prevAnsProv;
+  }
+});
+
+test("answerQuestion preserves currency, zero, and keeps Ollama answers unverified when Gemini semantic verifier is unavailable", async () => {
+  process.env.GEMINI_API_KEY ||= "mock-unit-key";
+  const geminiModels = geminiProxy.models as unknown as {
+    generateContent: (...args: unknown[]) => Promise<{ text: string }>;
+  };
+  const origGen = geminiModels.generateContent;
+  geminiModels.generateContent = async () => {
+    const err = new Error("quota exceeded") as Error & { status?: number };
+    err.status = 429;
+    throw err;
+  };
+
+  const prevAnsProv = process.env.ANSWER_PROVIDER;
+  process.env.ANSWER_PROVIDER = "ollama";
+
+  try {
+    const res = await answerQuestion("What are revenue budget, travel grant, and cash reserve?", {
+      deps: {
+        hybridSearch: async () => [
+          {
+            id: "c1",
+            content: `[Financial Table | Page 2 | Departmental Budget (In £)]
+Headers: Item | 2025 (£)
+Column Mapping: Col1: 2025
+Financial columns: 1
+Rows 1..4:
+- Revenue budget: 2025=£250,000
+- Travel grant: 2025=£64,500
+- Cash reserve: 2025=0
+- Deferred adjustment: 2025=[MISSING]`,
+            contentType: "FINANCIAL_TABLE",
+            headingContext: "Departmental Budget",
+            confidence: 96,
+            pageNumber: 2,
+            documentId: "doc-currency",
+            documentName: "currency.pdf",
+            rrfScore: 0.05,
+          },
+        ],
+        rerankChunks: async () => {
+          throw new ApiError(429, "Gemini quota");
+        },
+        generateOllamaAnswer: (q, ctx) =>
+          generateAnswerWithLocalQwen35(q, ctx, {
+            fetchFn: async () =>
+              new Response(
+                JSON.stringify({
+                  model: "qwen3.5:4b",
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify({
+                      answer:
+                        "For 2025, revenue budget was £250,000, travel grant was £64,500, and cash reserve was 0, while deferred adjustment was [MISSING] [S1].",
+                      citations: ["S1"],
+                      insufficientEvidence: false,
+                      calculations: [
+                        {
+                          label: "Total revenue and grant",
+                          operation: "add",
+                          operands: [
+                            { sourceId: "S1", rowLabel: "Revenue budget", columnLabel: "2025" },
+                            { sourceId: "S1", rowLabel: "Travel grant", columnLabel: "2025" },
+                          ],
+                        },
+                      ],
+                    }),
+                  },
+                }),
+                { status: 200 }
+              ),
+          }),
+        verifyAnswer: (q, gen, ctx) => verifyAnswer(q, gen, ctx, { provider: "gemini" }),
+      },
+    });
+
+    assert.equal(res.answerProvider, "ollama");
+    assert.equal(res.isCitationValid, true);
+    assert.equal(res.verifiedCalculations.length, 1);
+    assert.equal(res.verifiedCalculations[0].formattedResult, "£314,500");
+    assert.equal(res.numericalGrounding.ungroundedFigures.length, 0);
+    assert.equal(res.isVerified, false);
+    assert.ok(res.verificationErrors.some((e) => /verification unavailable/i.test(e)));
+  } finally {
+    geminiModels.generateContent = origGen;
+    if (prevAnsProv === undefined) delete process.env.ANSWER_PROVIDER;
+    else process.env.ANSWER_PROVIDER = prevAnsProv;
+  }
+});
+
+test("resolveVerificationProvider defaults to ollama and supports switching to gemini", () => {
+  const prev = process.env.VERIFICATION_PROVIDER;
+  try {
+    delete process.env.VERIFICATION_PROVIDER;
+    assert.equal(resolveVerificationProvider(), "ollama");
+    process.env.VERIFICATION_PROVIDER = "gemini";
+    assert.equal(resolveVerificationProvider(), "gemini");
+    process.env.VERIFICATION_PROVIDER = "ollama";
+    assert.equal(resolveVerificationProvider(), "ollama");
+    assert.equal(resolveVerificationProvider("gemini"), "gemini");
+    process.env.VERIFICATION_PROVIDER = "invalid_ver";
+    assert.throws(() => resolveVerificationProvider(), /Unsupported VERIFICATION_PROVIDER/);
+  } finally {
+    if (prev === undefined) delete process.env.VERIFICATION_PROVIDER;
+    else process.env.VERIFICATION_PROVIDER = prev;
+  }
+});
+
+test("verifyEvidenceWithQwen35 enforces think=false, stream=false and verifyAnswer stays fail-closed on timeouts/errors/malformed JSON", async () => {
+  const ctx = makeSampleContext();
+  let capturedBody: Record<string, unknown> | null = null;
+
+  const okVerify = await verifyEvidenceWithQwen35({
+    prompt: "Verify Total assets are £28,873m.",
+    fetchFn: async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          model: "qwen3.5:4b",
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              isSupported: true,
+              explanation: "Confirmed against S1.",
+            }),
+          },
+        }),
+        { status: 200 }
+      );
+    },
+  });
+
+  assert.equal(capturedBody?.["think"], false);
+  assert.equal(capturedBody?.["stream"], false);
+  assert.equal(okVerify.isSupported, true);
+
+  // Full pass when Qwen 3.5 verifies supported + deterministic checks pass
+  const verifiedPass = await verifyAnswer(
+    "What were total assets?",
+    { answer: "Total assets were £28,873m [S1].", sources: ctx.sources },
+    ctx,
+    { provider: "ollama", ollamaVerifyFn: async () => ({ isSupported: true, explanation: "Supported [S1]." }) }
+  );
+  assert.equal(verifiedPass.isVerified, true);
+  assert.equal(verifiedPass.isCitationValid, true);
+
+  // Deterministic citation rejection STILL fails isVerified even if verifier claims isSupported: true
+  const rejectedCitation = await verifyAnswer(
+    "What were total assets?",
+    { answer: "Total assets were £28,873m [S99].", sources: ctx.sources },
+    ctx,
+    { provider: "ollama", ollamaVerifyFn: async () => ({ isSupported: true, explanation: "Supported." }) }
+  );
+  assert.equal(rejectedCitation.isCitationValid, false);
+  assert.equal(rejectedCitation.isVerified, false);
+
+  // Timeout, connection error, 404, and malformed JSON fail closed -> isSupported=false -> isVerified=false
+  const failureFetchFns: Array<typeof fetch> = [
+    async () => {
+      throw new TypeError("fetch failed: ECONNREFUSED");
+    },
+    async (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const abortErr = new Error("Aborted");
+          abortErr.name = "AbortError";
+          reject(abortErr);
+        });
+      }),
+    async () => new Response(JSON.stringify({ error: "model missing" }), { status: 404 }),
+    async () =>
+      new Response(
+        JSON.stringify({ model: "qwen3.5:4b", message: { role: "assistant", content: "{bad" } }),
+        { status: 200 }
+      ),
+  ];
+
+  for (const fetchFn of failureFetchFns) {
+    const failedVerify = await verifyAnswer(
+      "What were total assets?",
+      { answer: "Total assets were £28,873m [S1].", sources: ctx.sources },
+      ctx,
+      {
+        provider: "ollama",
+        ollamaVerifyFn: (p) => verifyEvidenceWithQwen35({ ...p, timeoutMs: 20, fetchFn }),
+      }
+    );
+    assert.equal(failedVerify.isVerified, false);
+    assert.ok(failedVerify.verificationErrors.some((e) => /verification unavailable/i.test(e)));
+  }
 });

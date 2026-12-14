@@ -288,6 +288,7 @@ test("answerQuestion handles Gemini 429/503 gracefully, isolates tenants, and ke
   // Default 429 behavior: graceful unavailable response (does NOT crash, does NOT auto-call Qwen)
   let fallbackCalled = false;
   const unavailableRes = await answerQuestion("What are total assets?", {
+    provider: "gemini",
     filters: { tenantId: "tenant-a", ownerId: "owner-a" },
     deps: {
       hybridSearch: async () => sampleChunks,
@@ -325,6 +326,7 @@ test("answerQuestion handles Gemini 429/503 gracefully, isolates tenants, and ke
 
   try {
     const fallbackRes = await answerQuestion("What are total assets?", {
+      provider: "gemini",
       filters: { tenantId: "tenant-a", ownerId: "owner-a" },
       allowOllamaFallback: true,
       deps: {
@@ -340,7 +342,8 @@ test("answerQuestion handles Gemini 429/503 gracefully, isolates tenants, and ke
           sources: context.sources,
           calculations: [],
         }),
-        verifyAnswer: async (q, gen, ctx) => verifyAnswer(q, gen, ctx),
+        verifyAnswer: async (q, gen, ctx) =>
+          verifyAnswer(q, gen, ctx, { provider: "gemini" }),
       },
     });
     assert.equal(fallbackRes.answerProvider, "ollama_fallback");

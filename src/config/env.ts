@@ -59,6 +59,17 @@ export const env = {
     "main.py"
   ),
   ...redisConfig,
+  answerProvider: (process.env.ANSWER_PROVIDER || "ollama").toLowerCase(),
+  verificationProvider: (
+    process.env.VERIFICATION_PROVIDER || "ollama"
+  ).toLowerCase(),
+  ollamaQwen35Model:
+    process.env.OLLAMA_QWEN35_MODEL || "qwen3.5:4b",
+  ollamaVerificationTimeoutMs: Number(
+    process.env.OLLAMA_VERIFICATION_TIMEOUT_MS ||
+      process.env.OLLAMA_QWEN35_TIMEOUT_MS ||
+      600000
+  ),
   embeddingProvider: (process.env.EMBEDDING_PROVIDER || "gemini").toLowerCase(),
   ollamaUrl: process.env.OLLAMA_URL || "http://localhost:11434",
   ollamaEmbeddingModel:

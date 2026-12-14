@@ -398,7 +398,8 @@ Total taxpayers' equity: £(163,470)m [S1]
         calculations: parsed.calculations,
         calculationParseErrors: parsed.parseErrors,
       },
-      ctx
+      ctx,
+      { provider: "gemini" }
     );
 
     assert.equal(verifiedRes.isVerified, true);
@@ -416,7 +417,8 @@ Total taxpayers' equity: £(163,470)m [S1]
         answer: "Combined liabilities: £(192,343)m [S1].",
         sources: ctx.sources,
       },
-      ctx
+      ctx,
+      { provider: "gemini" }
     );
     assert.equal(unverifiedRes.isVerified, false);
     assert.equal(unverifiedRes.isCitationValid, true);
@@ -436,4 +438,103 @@ Total taxpayers' equity: £(163,470)m [S1]
   } finally {
     geminiModels.generateContent = origGenerateContent;
   }
+});
+
+test("extractFinancialNumbers and analyzeNumericalGrounding support table =0 while rejecting [EMPTY], [MISSING], and currency mismatches", () => {
+  // Explicit =0 table assignment is recognized without matching arbitrary prose integers
+  const zeroTokens = extractFinancialNumbers("Contingency cash reserve: 2025 Approved=0 | 2024 Prior=£12,000");
+  assert.equal(zeroTokens.length, 2);
+  assert.equal(zeroTokens[0].decimal.coefficient, 0n);
+  assert.equal(zeroTokens[1].decimal.coefficient, 12000n);
+  assert.deepEqual(extractFinancialNumbers("Section 0 Page 2025 Option 0"), []);
+
+  const gbpZeroCtx = buildContext(
+    fallbackRerankChunks([
+      {
+        id: "z1",
+        content: `[Financial Table | Page 2 | Grant Budget (In £)]
+Headers: Item | 2025 Approved (£)
+Column Mapping: Col1: 2025 Approved
+Financial columns: 1
+Rows 1..4:
+- Contingency cash reserve: 2025 Approved=0
+- Deferred audit credit: 2025 Approved=[EMPTY]
+- Unverified accrual: 2025 Approved=[MISSING]
+- Intercompany offset: 2025 Approved=—`,
+        contentType: "FINANCIAL_TABLE",
+        tableId: "p2_z",
+        tableType: "financial",
+        pageNumber: 2,
+        documentId: "doc-z",
+        documentName: "budget.pdf",
+        rrfScore: 0.05,
+      },
+    ]),
+    5
+  );
+
+  const gbpZeroGrounding = analyzeNumericalGrounding(
+    "Contingency cash reserve was £0 [S1].",
+    gbpZeroCtx.contextText
+  );
+  assert.deepEqual(gbpZeroGrounding.directFigures, ["£0"]);
+  assert.deepEqual(gbpZeroGrounding.ungroundedFigures, []);
+
+  // Currency mismatch: source table in $ must reject £0
+  const usdZeroCtx = buildContext(
+    fallbackRerankChunks([
+      {
+        id: "z2",
+        content: `[Financial Table | Page 2 | US Grant Budget (In $)]
+Headers: Item | 2025 ($)
+Column Mapping: Col1: 2025
+Financial columns: 1
+Rows 1..1:
+- Contingency cash reserve: 2025=0`,
+        contentType: "FINANCIAL_TABLE",
+        tableId: "p2_usd",
+        tableType: "financial",
+        pageNumber: 2,
+        documentId: "doc-usd",
+        documentName: "us-budget.pdf",
+        rrfScore: 0.05,
+      },
+    ]),
+    5
+  );
+  const currencyMismatch = analyzeNumericalGrounding(
+    "Contingency cash reserve was £0 [S1].",
+    usdZeroCtx.contextText
+  );
+  assert.deepEqual(currencyMismatch.ungroundedFigures, ["£0"]);
+
+  // [EMPTY], [MISSING], and dash cells only -> £0 MUST remain ungrounded
+  const emptyOnlyCtx = buildContext(
+    fallbackRerankChunks([
+      {
+        id: "z3",
+        content: `[Financial Table | Page 2 | Sparse Table (In £)]
+Headers: Item | 2025 (£)
+Column Mapping: Col1: 2025
+Financial columns: 1
+Rows 1..3:
+- Deferred audit credit: 2025=[EMPTY]
+- Unverified accrual: 2025=[MISSING]
+- Intercompany offset: 2025=—`,
+        contentType: "FINANCIAL_TABLE",
+        tableId: "p2_empty",
+        tableType: "financial",
+        pageNumber: 2,
+        documentId: "doc-empty",
+        documentName: "sparse.pdf",
+        rrfScore: 0.05,
+      },
+    ]),
+    5
+  );
+  const falseZero = analyzeNumericalGrounding(
+    "Deferred audit credit was £0 [S1].",
+    emptyOnlyCtx.contextText
+  );
+  assert.deepEqual(falseZero.ungroundedFigures, ["£0"]);
 });

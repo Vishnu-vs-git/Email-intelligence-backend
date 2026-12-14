@@ -296,11 +296,13 @@ function detectHeaderCurrencyAndUnit(text: string): {
   currency: CurrencyCode;
   unit: ScaleUnit;
 } {
-  const headerMatch = text.match(/In\s+([£$€])?(m|bn|k|'000|’000)\b/i);
+  const headerMatch = text.match(
+    /(?:In\s+([£$€])(?:(m|bn|k|'000|’000)\b|(?=$|\s|[\)\r\n|/,]))|In\s+(m|bn|k|'000|’000)\b)/i
+  );
   if (headerMatch) {
     return {
       currency: normalizeCurrency(headerMatch[1] ?? null),
-      unit: normalizeUnit(headerMatch[2] ?? null),
+      unit: normalizeUnit(headerMatch[2] ?? headerMatch[3] ?? null),
     };
   }
   return { currency: null, unit: null };
@@ -346,13 +348,14 @@ export function extractFinancialNumbers(text: string): ParsedFinancialNumber[] {
   // 4) Explicit signed number: -181,784, -10.5, +28,873
   // 5) Comma-grouped number: 28,873, 1,234.56
   // 6) Percentage or bare decimal number: 12.5%, 69.12
+  // 7) Explicit table-assignment zero: =0 or =0.0 (never bare integer 0 in prose)
   const re =
-    /(?:([+-]?)\s*([£$€])\s*\(\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*\)|([+-]?)\s*([£$€])\s*([+-]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)|(?:(?<=^|[\s=:;\[,(]))\(\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*\)(?=(?:\s*(?:bn|m|k|'000|%))?(?:$|[\s|.,;:)\]\r\n]))|([+-])\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)|(\d{1,3}(?:,\d{3})+(?:\.\d+)?)|(\d+\.\d+)|(\d+)(?=%))(bn|m|k|'000|%)?/gi;
+    /(?:([+-]?)\s*([£$€])\s*\(\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*\)|([+-]?)\s*([£$€])\s*([+-]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)|(?:(?<=^|[\s=:;\[,(]))\(\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*\)(?=(?:\s*(?:bn|m|k|'000|%))?(?:$|[\s|.,;:)\]\r\n]))|([+-])\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)|(\d{1,3}(?:,\d{3})+(?:\.\d+)?)|(\d+\.\d+)|(\d+)(?=%)|(?<==\s*)([+-]?0(?:\.0+)?)(?=(?:\s*(?:bn|m|k|'000|%))?(?:$|[\s|,;\r\n]|\.(?!\d))))(bn|m|k|'000|%)?/gi;
 
   let m: RegExpExecArray | null;
   while ((m = re.exec(masked)) !== null) {
     const rawToken = text.slice(m.index, m.index + m[0].length);
-    const trailingUnit = normalizeUnit(m[13] ?? null);
+    const trailingUnit = normalizeUnit(m[14] ?? null);
 
     let currency: CurrencyCode = null;
     let unsignedStr = "";
@@ -412,6 +415,11 @@ export function extractFinancialNumbers(text: string): ParsedFinancialNumber[] {
       unsignedStr = m[12];
       isNegative = false;
       reportToken = `${unsignedStr}%`;
+    } else if (m[13] !== undefined) {
+      // Explicit table-assignment zero: =0 or =0.0
+      unsignedStr = m[13].replace(/^[+-]/, "");
+      isNegative = false;
+      reportToken = `${unsignedStr}${trailingUnit ?? ""}`;
     } else {
       continue;
     }

@@ -8,6 +8,7 @@
 
 import http from "node:http";
 import https from "node:https";
+import type { GeneratedAnswer } from "./answer-generation.service.js";
 import type { BuiltContext } from "./context-builder.service.js";
 import {
   buildOllamaAnswerPrompt,
@@ -27,6 +28,7 @@ export interface GenerateAnswerWithQwen35Params {
   numPredict?: number;
   think?: boolean;
   keepAlive?: string;
+  throwOnValidationErrors?: boolean;
   fetchFn?: typeof fetch;
 }
 
@@ -105,6 +107,32 @@ const ANSWER_JSON_SCHEMA = {
   },
   required: ["answer", "citations", "insufficientEvidence", "calculations"],
 } as const;
+
+const VERIFICATION_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    isSupported: { type: "boolean" },
+    explanation: { type: "string" },
+  },
+  required: ["isSupported", "explanation"],
+} as const;
+
+export interface VerifyEvidenceWithQwen35Params {
+  prompt: string;
+  model?: string;
+  baseUrl?: string;
+  timeoutMs?: number;
+  numCtx?: number;
+  numPredict?: number;
+  think?: boolean;
+  keepAlive?: string;
+  fetchFn?: typeof fetch;
+}
+
+export interface Qwen35VerificationEvaluation {
+  isSupported: boolean;
+  explanation: string;
+}
 
 // Serialize local Ollama generation calls so CPU/RAM are not contended by concurrent inference.
 let activeQwen35Queue: Promise<void> = Promise.resolve();
@@ -243,69 +271,30 @@ function postJsonNodeHttp(
   });
 }
 
-export async function generateAnswerWithQwen35(
-  params: GenerateAnswerWithQwen35Params
-): Promise<Qwen35AnswerGenerationResult> {
-  if (!params.question || !params.question.trim()) {
-    throw new Error("Question cannot be empty");
-  }
-  if (!params.context || !Array.isArray(params.context.sources)) {
-    throw new Error("Valid BuiltContext is required");
-  }
-
-  const config = resolveSettings(params);
-
-  if (
-    !params.context.contextText.trim() ||
-    params.context.sources.length === 0
-  ) {
-    return {
-      answer:
-        "Insufficient evidence: no relevant document chunks were provided to answer this question.",
-      sources: [],
-      calculations: [],
-      calculationParseErrors: [],
-      model: config.model,
-      citations: [],
-      insufficientEvidence: true,
-      validationErrors: [],
-      thinkEnabled: config.think,
-      thinkingChars: 0,
-      telemetry: {
-        model: config.model,
-        modelDurationMs: null,
-        loadDurationMs: null,
-        promptEvalDurationMs: null,
-        evalDurationMs: null,
-        totalDurationMs: 0,
-        promptTokens: null,
-        completionTokens: null,
-        totalTokens: null,
-        doneReason: "empty_context",
-      },
-    };
-  }
-
+async function requestOllamaQwen35Chat(params: {
+  config: ReturnType<typeof resolveSettings>;
+  system: string;
+  user: string;
+  format: Record<string, unknown>;
+  contextLabel?: string;
+}): Promise<{ rawContent: string; thinkingText: string; telemetry: OllamaGenerationTelemetry }> {
+  const { config } = params;
   return runSerially(async () => {
     const startMs = Date.now();
-    const { system, user } = buildOllamaAnswerPrompt(
-      params.question,
-      params.context
-    );
     const requestBody = JSON.stringify({
       model: config.model,
       stream: false,
       think: config.think,
       keep_alive: config.keepAlive,
-      format: ANSWER_JSON_SCHEMA,
+      format: params.format,
       options: {
         temperature: 0,
         num_ctx: config.numCtx,
         num_predict: config.numPredict,
       },
       messages: [
-        { role: "system", content: system },
-        { role: "user", content: user },
+        { role: "system", content: params.system },
+        { role: "user", content: params.user },
       ],
     });
 
@@ -318,15 +307,12 @@ export async function generateAnswerWithQwen35(
 
       try {
         if (config.fetchFn) {
-          const response = await config.fetchFn(
-            `${config.baseUrl}/api/chat`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: requestBody,
-              signal: controller.signal,
-            }
-          );
+          const response = await config.fetchFn(`${config.baseUrl}/api/chat`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: requestBody,
+            signal: controller.signal,
+          });
           status = response.status;
           responseText = await response.text();
         } else {
@@ -411,47 +397,218 @@ export async function generateAnswerWithQwen35(
         });
       }
 
-      let parsedResult: ReturnType<typeof parseAndValidateOllamaAnswerOutput>;
-      try {
-        parsedResult = parseAndValidateOllamaAnswerOutput(
-          rawContent,
-          params.context
-        );
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        throw new OllamaAnswerValidationError(errMsg, {
-          rawContent,
-          validationErrors: [errMsg],
-          telemetry,
-        });
-      }
-
-      if (parsedResult.validationErrors.length > 0) {
-        throw new OllamaAnswerValidationError(
-          `Qwen 3.5 answer validation failed: ${parsedResult.validationErrors.join("; ")}`,
-          {
-            rawContent,
-            validationErrors: parsedResult.validationErrors,
-            telemetry,
-          }
-        );
-      }
-
-      return {
-        answer: parsedResult.answer,
-        sources: parsedResult.citedSources,
-        calculations: parsedResult.calculations,
-        calculationParseErrors: parsedResult.calculationParseErrors,
-        model: telemetry.model,
-        citations: parsedResult.citations,
-        insufficientEvidence: parsedResult.insufficientEvidence,
-        validationErrors: parsedResult.validationErrors,
-        thinkEnabled: config.think,
-        thinkingChars: thinkingText.length,
-        telemetry,
-      };
+      return { rawContent, thinkingText, telemetry };
     } finally {
       clearTimeout(timeoutHandle);
     }
   });
+}
+
+export async function generateAnswerWithQwen35(
+  params: GenerateAnswerWithQwen35Params
+): Promise<Qwen35AnswerGenerationResult> {
+  if (!params.question || !params.question.trim()) {
+    throw new Error("Question cannot be empty");
+  }
+  if (!params.context || !Array.isArray(params.context.sources)) {
+    throw new Error("Valid BuiltContext is required");
+  }
+
+  const config = resolveSettings(params);
+
+  if (
+    !params.context.contextText.trim() ||
+    params.context.sources.length === 0
+  ) {
+    return {
+      answer:
+        "Insufficient evidence: no relevant document chunks were provided to answer this question.",
+      sources: [],
+      calculations: [],
+      calculationParseErrors: [],
+      model: config.model,
+      citations: [],
+      insufficientEvidence: true,
+      validationErrors: [],
+      thinkEnabled: config.think,
+      thinkingChars: 0,
+      telemetry: {
+        model: config.model,
+        modelDurationMs: null,
+        loadDurationMs: null,
+        promptEvalDurationMs: null,
+        evalDurationMs: null,
+        totalDurationMs: 0,
+        promptTokens: null,
+        completionTokens: null,
+        totalTokens: null,
+        doneReason: "empty_context",
+      },
+    };
+  }
+
+  const { system, user } = buildOllamaAnswerPrompt(
+    params.question,
+    params.context
+  );
+  const { rawContent, thinkingText, telemetry } =
+    await requestOllamaQwen35Chat({
+      config,
+      system,
+      user,
+      format: ANSWER_JSON_SCHEMA as unknown as Record<string, unknown>,
+    });
+
+  let parsedResult: ReturnType<typeof parseAndValidateOllamaAnswerOutput>;
+  try {
+    parsedResult = parseAndValidateOllamaAnswerOutput(
+      rawContent,
+      params.context
+    );
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    throw new OllamaAnswerValidationError(errMsg, {
+      rawContent,
+      validationErrors: [errMsg],
+      telemetry,
+    });
+  }
+
+  if (
+    parsedResult.validationErrors.length > 0 &&
+    params.throwOnValidationErrors !== false
+  ) {
+    throw new OllamaAnswerValidationError(
+      `Qwen 3.5 answer validation failed: ${parsedResult.validationErrors.join("; ")}`,
+      {
+        rawContent,
+        validationErrors: parsedResult.validationErrors,
+        telemetry,
+      }
+    );
+  }
+
+  return {
+    answer: parsedResult.answer,
+    sources: parsedResult.citedSources,
+    calculations: parsedResult.calculations,
+    calculationParseErrors: parsedResult.calculationParseErrors,
+    model: telemetry.model,
+    citations: parsedResult.citations,
+    insufficientEvidence: parsedResult.insufficientEvidence,
+    validationErrors: parsedResult.validationErrors,
+    thinkEnabled: config.think,
+    thinkingChars: thinkingText.length,
+    telemetry,
+  };
+}
+
+/**
+ * Independent local semantic verification call via Qwen 3.5 (think=false, stream=false)
+ * reusing the serialized Ollama HTTP transport.
+ */
+export async function verifyEvidenceWithQwen35(
+  params: VerifyEvidenceWithQwen35Params
+): Promise<Qwen35VerificationEvaluation> {
+  if (!params.prompt || !params.prompt.trim()) {
+    throw new Error("Verification prompt cannot be empty");
+  }
+
+  const resolvedTimeout =
+    params.timeoutMs ??
+    (process.env.OLLAMA_VERIFICATION_TIMEOUT_MS
+      ? Number(process.env.OLLAMA_VERIFICATION_TIMEOUT_MS)
+      : undefined);
+
+  const config = resolveSettings({
+    question: "verify",
+    context: { contextText: "", sources: [], totalChunks: 0 },
+    model: params.model,
+    baseUrl: params.baseUrl,
+    timeoutMs: resolvedTimeout,
+    numCtx: params.numCtx,
+    numPredict: params.numPredict,
+    think: params.think ?? false,
+    keepAlive: params.keepAlive,
+    fetchFn: params.fetchFn,
+  });
+
+  const { rawContent, telemetry } = await requestOllamaQwen35Chat({
+    config,
+    system:
+      "You are an independent, fail-closed document evidence verification judge. " +
+      "Respond strictly with JSON containing boolean 'isSupported' and a concise one-sentence 'explanation' (under 25 words). " +
+      "Set isSupported to true ONLY when every claim, financial number, currency symbol, unit, sign/parenthesis, zero/[EMPTY]/[MISSING] status, and source citation in the answer is fully supported by the supplied evidence or deterministic calculations. " +
+      "Whenever anything is unsupported, contradicted, fabricated, mis-cited, or uncertain, set isSupported to false.",
+    user: params.prompt,
+    format: VERIFICATION_JSON_SCHEMA as unknown as Record<string, unknown>,
+  });
+
+  const cleaned = rawContent
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+
+  if (!cleaned) {
+    throw new Error("Ollama returned an empty verification response");
+  }
+
+  let parsed: { isSupported?: unknown; explanation?: unknown };
+  try {
+    parsed = JSON.parse(cleaned) as {
+      isSupported?: unknown;
+      explanation?: unknown;
+    };
+  } catch {
+    throw new Error(
+      `Ollama returned invalid verification JSON (doneReason=${telemetry.doneReason ?? "unknown"})`
+    );
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof parsed.isSupported !== "boolean" ||
+    typeof parsed.explanation !== "string" ||
+    !parsed.explanation.trim()
+  ) {
+    throw new Error("Invalid Ollama evidence verification response structure");
+  }
+
+  return {
+    isSupported: parsed.isSupported,
+    explanation: parsed.explanation.trim(),
+  };
+}
+
+/**
+ * Production RAG adapter reusing generateAnswerWithQwen35() with think=false, stream=false,
+ * preserving full retrieved context.sources and allowing downstream verifyAnswer()
+ * to reject invalid/missing citations deterministically rather than throwing HTTP 500.
+ */
+export async function generateAnswerWithLocalQwen35(
+  query: string,
+  context: BuiltContext,
+  options: Omit<
+    GenerateAnswerWithQwen35Params,
+    "question" | "context" | "throwOnValidationErrors"
+  > = {}
+): Promise<GeneratedAnswer> {
+  const result = await generateAnswerWithQwen35({
+    ...options,
+    question: query,
+    context,
+    think: options.think ?? false,
+    throwOnValidationErrors: false,
+  });
+
+  return {
+    answer: result.answer,
+    sources: context.sources,
+    calculations: result.calculations,
+    calculationParseErrors: result.calculationParseErrors,
+    insufficientEvidence: result.insufficientEvidence,
+  };
 }

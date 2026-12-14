@@ -12,6 +12,7 @@ export interface GeneratedAnswer {
   sources: BuiltContext["sources"];
   calculations?: CalculationSpec[];
   calculationParseErrors?: string[];
+  insufficientEvidence?: boolean;
 }
 
 export function extractCalculationSpecsFromAnswer(rawText: string): {

@@ -1,3 +1,4 @@
+import { env } from "../../config/env.js";
 import prisma from "../../config/database.js";
 import {
   hybridSearch,
@@ -10,10 +11,12 @@ import { fallbackRerankChunks } from "../retrieval/fallback-reranking.service.js
 import { buildContext, type ContextSource } from "./context-builder.service.js";
 import { generateAnswer, type GeneratedAnswer } from "./answer-generation.service.js";
 import { generateAnswerWithOllama } from "./ollama-answer-generation.test-service.js";
+import { generateAnswerWithLocalQwen35 } from "./ollama-qwen35-answer-generation.test-service.js";
 import {
   verifyAnswer,
   type AnswerVerificationResult,
   type NumericalGroundingBreakdown,
+  type VerificationProvider,
 } from "./answer-verification.service.js";
 import type { VerifiedCalculation } from "./financial-calculator.service.js";
 import { ApiError } from "../../utils/api-error.js";
@@ -32,6 +35,7 @@ export interface QuestionAnsweringDependencies {
   ) => Promise<HybridSearchResult[]>;
   rerankChunks?: typeof rerankChunks;
   generateAnswer?: (query: string, context: ReturnType<typeof buildContext>) => Promise<GeneratedAnswer>;
+  generateOllamaAnswer?: (query: string, context: ReturnType<typeof buildContext>) => Promise<GeneratedAnswer>;
   generateFallbackAnswer?: (params: {
     question: string;
     context: ReturnType<typeof buildContext>;
@@ -43,9 +47,13 @@ export interface QuestionAnsweringDependencies {
   ) => Promise<AnswerVerificationResult>;
 }
 
+export type AnswerProvider = "ollama" | "gemini";
+
 export interface QuestionAnsweringOptions {
   filters?: RetrievalFilters;
   maxContextChunks?: number;
+  provider?: AnswerProvider;
+  verificationProvider?: VerificationProvider;
   allowOllamaFallback?: boolean;
   deps?: QuestionAnsweringDependencies;
 }
@@ -58,11 +66,27 @@ export interface QuestionAnsweringResult {
   insufficientEvidence: boolean;
   generationUnavailable?: boolean;
   rerankingStrategy: "gemini" | "fallback";
-  answerProvider?: "gemini" | "ollama_fallback" | "unavailable";
+  answerProvider?: "ollama" | "gemini" | "ollama_fallback" | "unavailable";
   sources: ContextSource[];
   verificationErrors: string[];
   verifiedCalculations: VerifiedCalculation[];
   numericalGrounding: NumericalGroundingBreakdown;
+}
+
+export function resolveAnswerProvider(override?: AnswerProvider): AnswerProvider {
+  const raw = (override ?? process.env.ANSWER_PROVIDER ?? env.answerProvider ?? "ollama")
+    .trim()
+    .toLowerCase();
+  if (!raw || raw === "ollama") {
+    return "ollama";
+  }
+  if (raw === "gemini") {
+    return "gemini";
+  }
+  throw new ApiError(
+    500,
+    `Unsupported ANSWER_PROVIDER "${raw}". Supported providers: ollama, gemini.`
+  );
 }
 
 async function defaultVerifyDocumentAccess(
@@ -85,6 +109,32 @@ async function defaultVerifyDocumentAccess(
   }
 }
 
+function buildGenerationUnavailableResult(params: {
+  question: string;
+  errorMessage: string;
+  rerankingStrategy: "gemini" | "fallback";
+  sources: ContextSource[];
+}): QuestionAnsweringResult {
+  return {
+    question: params.question,
+    answer: `Answer generation is temporarily unavailable (${params.errorMessage}). Relevant document excerpts were retrieved in sources.`,
+    isVerified: false,
+    isCitationValid: false,
+    insufficientEvidence: false,
+    generationUnavailable: true,
+    rerankingStrategy: params.rerankingStrategy,
+    answerProvider: "unavailable",
+    sources: params.sources,
+    verificationErrors: [params.errorMessage],
+    verifiedCalculations: [],
+    numericalGrounding: {
+      directFigures: [],
+      derivedFigures: [],
+      ungroundedFigures: [],
+    },
+  };
+}
+
 export async function answerQuestion(
   question: string,
   options: QuestionAnsweringOptions = {}
@@ -94,6 +144,7 @@ export async function answerQuestion(
   }
 
   const deps = options.deps ?? {};
+  const primaryProvider = resolveAnswerProvider(options.provider);
   const checkAccess = deps.verifyDocumentAccess ?? defaultVerifyDocumentAccess;
   if (options.filters?.documentId) {
     await checkAccess(
@@ -108,8 +159,11 @@ export async function answerQuestion(
 
   if (hybridResults.length === 0) {
     const emptyContext = buildContext([], 5);
-    const runGenerate = deps.generateAnswer ?? generateAnswer;
-    const emptyAnswer = await runGenerate(question, emptyContext);
+    const runEmptyGenerate =
+      primaryProvider === "ollama"
+        ? deps.generateOllamaAnswer ?? generateAnswerWithLocalQwen35
+        : deps.generateAnswer ?? generateAnswer;
+    const emptyAnswer = await runEmptyGenerate(question, emptyContext);
     return {
       question,
       answer: emptyAnswer.answer,
@@ -117,7 +171,7 @@ export async function answerQuestion(
       isCitationValid: false,
       insufficientEvidence: true,
       rerankingStrategy: "fallback",
-      answerProvider: "gemini",
+      answerProvider: primaryProvider,
       sources: [],
       verificationErrors: ["No relevant evidence found in indexed documents."],
       verifiedCalculations: [],
@@ -158,58 +212,74 @@ export async function answerQuestion(
     (siblingCount > 0 ? Math.min(10, 5 + siblingCount) : 5);
 
   const context = buildContext(rerankedResults, effectiveMaxChunks);
-  const runGenerate = deps.generateAnswer ?? generateAnswer;
-  const runVerify = deps.verifyAnswer ?? verifyAnswer;
+  const runGenerateGemini = deps.generateAnswer ?? generateAnswer;
+  const runGenerateOllama = deps.generateOllamaAnswer ?? generateAnswerWithLocalQwen35;
+  const runVerify =
+    deps.verifyAnswer ??
+    ((q: string, gen: GeneratedAnswer, ctx: ReturnType<typeof buildContext>) =>
+      verifyAnswer(
+        q,
+        gen,
+        ctx,
+        options.verificationProvider
+          ? { provider: options.verificationProvider }
+          : undefined
+      ));
 
   const fallbackEnabled =
     options.allowOllamaFallback === true ||
     process.env.QA_ALLOW_OLLAMA_FALLBACK === "true";
 
   let generatedAnswer: GeneratedAnswer;
-  let answerProvider: "gemini" | "ollama_fallback" | "unavailable" = "gemini";
+  let answerProvider: "ollama" | "gemini" | "ollama_fallback" | "unavailable" =
+    primaryProvider;
 
-  try {
-    generatedAnswer = await runGenerate(question, context);
-  } catch (error) {
-    if (error instanceof ApiError && [429, 503].includes(error.statusCode)) {
-      if (fallbackEnabled) {
-        console.warn(
-          `Gemini generation unavailable (${error.statusCode}). Using explicitly configured Ollama fallback.`
-        );
-        const runFallbackGen =
-          deps.generateFallbackAnswer ??
-          ((p: { question: string; context: ReturnType<typeof buildContext> }) =>
-            generateAnswerWithOllama({ question: p.question, context: p.context }));
-        generatedAnswer = await runFallbackGen({ question, context });
-        answerProvider = "ollama_fallback";
+  if (primaryProvider === "ollama") {
+    try {
+      generatedAnswer = await runGenerateOllama(question, context);
+    } catch (error) {
+      const errorMessage =
+        error instanceof Error ? error.message : String(error);
+      return buildGenerationUnavailableResult({
+        question,
+        errorMessage,
+        rerankingStrategy,
+        sources: context.sources,
+      });
+    }
+  } else {
+    try {
+      generatedAnswer = await runGenerateGemini(question, context);
+    } catch (error) {
+      if (error instanceof ApiError && [429, 503].includes(error.statusCode)) {
+        if (fallbackEnabled) {
+          console.warn(
+            `Gemini generation unavailable (${error.statusCode}). Using explicitly configured Ollama fallback.`
+          );
+          const runFallbackGen =
+            deps.generateFallbackAnswer ??
+            ((p: { question: string; context: ReturnType<typeof buildContext> }) =>
+              generateAnswerWithOllama({ question: p.question, context: p.context }));
+          generatedAnswer = await runFallbackGen({ question, context });
+          answerProvider = "ollama_fallback";
+        } else {
+          return buildGenerationUnavailableResult({
+            question,
+            errorMessage: error.message,
+            rerankingStrategy,
+            sources: context.sources,
+          });
+        }
       } else {
-        return {
-          question,
-          answer: `Answer generation is temporarily unavailable (${error.message}). Relevant document excerpts were retrieved in sources.`,
-          isVerified: false,
-          isCitationValid: false,
-          insufficientEvidence: false,
-          generationUnavailable: true,
-          rerankingStrategy,
-          answerProvider: "unavailable",
-          sources: context.sources,
-          verificationErrors: [error.message],
-          verifiedCalculations: [],
-          numericalGrounding: {
-            directFigures: [],
-            derivedFigures: [],
-            ungroundedFigures: [],
-          },
-        };
+        throw error;
       }
-    } else {
-      throw error;
     }
   }
 
   const verification = await runVerify(question, generatedAnswer, context);
 
   const insufficientEvidence =
+    generatedAnswer.insufficientEvidence === true ||
     verification.sources.length === 0 ||
     /do not provide enough information|does not contain|do not contain any information|no mention of|not mention|no information regarding|not provided in|couldn't find relevant|insufficient/i.test(
       verification.answer
