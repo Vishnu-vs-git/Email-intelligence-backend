@@ -11,6 +11,11 @@ import https from "node:https";
 import type { GeneratedAnswer } from "./answer-generation.service.js";
 import type { BuiltContext } from "./context-builder.service.js";
 import {
+  createAbortError,
+  isAbortError,
+  throwIfAborted,
+} from "../../utils/abort.js";
+import {
   buildOllamaAnswerPrompt,
   OllamaAnswerValidationError,
   parseAndValidateOllamaAnswerOutput,
@@ -30,6 +35,7 @@ export interface GenerateAnswerWithQwen35Params {
   keepAlive?: string;
   throwOnValidationErrors?: boolean;
   fetchFn?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export interface Qwen35AnswerGenerationResult
@@ -127,6 +133,7 @@ export interface VerifyEvidenceWithQwen35Params {
   think?: boolean;
   keepAlive?: string;
   fetchFn?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export interface Qwen35VerificationEvaluation {
@@ -137,13 +144,70 @@ export interface Qwen35VerificationEvaluation {
 // Serialize local Ollama generation calls so CPU/RAM are not contended by concurrent inference.
 let activeQwen35Queue: Promise<void> = Promise.resolve();
 
-function runSerially<T>(task: () => Promise<T>): Promise<T> {
-  const result = activeQwen35Queue.then(task, task);
-  activeQwen35Queue = result.then(
-    () => undefined,
-    () => undefined
-  );
-  return result;
+function runSerially<T>(
+  task: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      createAbortError("Ollama request canceled before entering queue")
+    );
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let started = false;
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener("abort", onQueuedAbort);
+      }
+    };
+
+    const onQueuedAbort = () => {
+      if (!settled && !started) {
+        settled = true;
+        cleanup();
+        reject(createAbortError("Ollama request canceled while waiting in queue"));
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onQueuedAbort, { once: true });
+    }
+
+    const scheduled = activeQwen35Queue.then(async () => {
+      if (settled || signal?.aborted) {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(createAbortError("Ollama request canceled before starting"));
+        }
+        return;
+      }
+
+      started = true;
+      try {
+        const value = await task();
+        cleanup();
+        if (!settled) {
+          settled = true;
+          resolve(value);
+        }
+      } catch (err) {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
+    });
+
+    activeQwen35Queue = scheduled.then(
+      () => undefined,
+      () => undefined
+    );
+  });
 }
 
 function nsToMs(ns: unknown): number | null {
@@ -229,11 +293,24 @@ function resolveSettings(params: GenerateAnswerWithQwen35Params) {
 function postJsonNodeHttp(
   urlStr: string,
   bodyStr: string,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<{ status: number; bodyText: string }> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError("Ollama request canceled by client"));
+  }
+
   return new Promise((resolve, reject) => {
     const parsedUrl = new URL(urlStr);
     const transport = parsedUrl.protocol === "https:" ? https : http;
+    let settled = false;
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
     const req = transport.request(
       parsedUrl,
       {
@@ -248,22 +325,40 @@ function postJsonNodeHttp(
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
-          resolve({
-            status: res.statusCode ?? 0,
-            bodyText: Buffer.concat(chunks).toString("utf8"),
-          });
+          cleanup();
+          if (!settled) {
+            settled = true;
+            resolve({
+              status: res.statusCode ?? 0,
+              bodyText: Buffer.concat(chunks).toString("utf8"),
+            });
+          }
         });
       }
     );
 
-    req.on("timeout", () => {
-      const abortErr = new Error("Aborted");
-      abortErr.name = "AbortError";
+    const onAbort = () => {
+      const abortErr = createAbortError("Ollama request canceled by client");
       req.destroy(abortErr);
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    req.on("timeout", () => {
+      const timeoutErr = createAbortError(
+        `Ollama request timed out after ${timeoutMs}ms`
+      );
+      req.destroy(timeoutErr);
     });
 
     req.on("error", (err) => {
-      reject(err);
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
     });
 
     req.write(bodyStr);
@@ -277,9 +372,11 @@ async function requestOllamaQwen35Chat(params: {
   user: string;
   format: Record<string, unknown>;
   contextLabel?: string;
+  signal?: AbortSignal;
 }): Promise<{ rawContent: string; thinkingText: string; telemetry: OllamaGenerationTelemetry }> {
-  const { config } = params;
+  const { config, signal } = params;
   return runSerially(async () => {
+    throwIfAborted(signal, "Ollama request canceled by client");
     const startMs = Date.now();
     const requestBody = JSON.stringify({
       model: config.model,
@@ -299,7 +396,17 @@ async function requestOllamaQwen35Chat(params: {
     });
 
     const controller = new AbortController();
-    const timeoutHandle = setTimeout(() => controller.abort(), config.timeoutMs);
+    let timedOut = false;
+    const onClientAbort = () => {
+      controller.abort(createAbortError("Ollama request canceled by client"));
+    };
+    if (signal) {
+      signal.addEventListener("abort", onClientAbort, { once: true });
+    }
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, config.timeoutMs);
 
     try {
       let status: number;
@@ -320,13 +427,17 @@ async function requestOllamaQwen35Chat(params: {
           const res = await postJsonNodeHttp(
             `${config.baseUrl}/api/chat`,
             requestBody,
-            config.timeoutMs
+            config.timeoutMs,
+            controller.signal
           );
           status = res.status;
           responseText = res.bodyText;
         }
       } catch (fetchError) {
-        if (fetchError instanceof Error && fetchError.name === "AbortError") {
+        if (signal?.aborted) {
+          throw createAbortError("Ollama request canceled by client");
+        }
+        if (timedOut || isAbortError(fetchError)) {
           throw new Error(
             `Ollama Qwen 3.5 request timed out after ${config.timeoutMs}ms`
           );
@@ -400,8 +511,11 @@ async function requestOllamaQwen35Chat(params: {
       return { rawContent, thinkingText, telemetry };
     } finally {
       clearTimeout(timeoutHandle);
+      if (signal) {
+        signal.removeEventListener("abort", onClientAbort);
+      }
     }
-  });
+  }, signal);
 }
 
 export async function generateAnswerWithQwen35(
@@ -457,13 +571,15 @@ export async function generateAnswerWithQwen35(
       system,
       user,
       format: ANSWER_JSON_SCHEMA as unknown as Record<string, unknown>,
+      signal: params.signal,
     });
 
   let parsedResult: ReturnType<typeof parseAndValidateOllamaAnswerOutput>;
   try {
     parsedResult = parseAndValidateOllamaAnswerOutput(
       rawContent,
-      params.context
+      params.context,
+      params.question
     );
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
@@ -542,6 +658,7 @@ export async function verifyEvidenceWithQwen35(
       "Whenever anything is unsupported, contradicted, fabricated, mis-cited, or uncertain, set isSupported to false.",
     user: params.prompt,
     format: VERIFICATION_JSON_SCHEMA as unknown as Record<string, unknown>,
+    signal: params.signal,
   });
 
   const cleaned = rawContent

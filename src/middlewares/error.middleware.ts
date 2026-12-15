@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import { ApiError } from "../utils/api-error.js";
+import { isAbortError } from "../utils/abort.js";
 
 export function errorMiddleware(
   error: unknown,
@@ -7,6 +8,16 @@ export function errorMiddleware(
   res: Response,
   _next: NextFunction
 ): void {
+  if (isAbortError(error)) {
+    if (!res.writableEnded && !res.headersSent) {
+      res.status(499).json({
+        success: false,
+        message: "Request canceled",
+      });
+    }
+    return;
+  }
+
   console.error("API Error:", error);
 
   if (error instanceof ApiError) {

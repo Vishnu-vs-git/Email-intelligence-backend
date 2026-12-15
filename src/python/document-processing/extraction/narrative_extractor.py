@@ -9,7 +9,9 @@ from typing import Any, Sequence
 
 import pymupdf
 import pytesseract
+import numpy as np
 from PIL import Image
+from PIL import ImageOps
 from pytesseract import Output
 
 DOC_PROC_DIR = Path(__file__).resolve().parent.parent
@@ -157,11 +159,20 @@ def render_page_image(page: pymupdf.Page, dpi: int = RENDER_DPI) -> Image.Image:
 
 
 def _run_tesseract_psm3_pass(image: Image.Image) -> tuple[list[dict[str, Any]], float]:
+    return _run_tesseract_pass(image, 3, "tesseract_psm3")
+
+
+def _run_tesseract_pass(
+    image: Image.Image, psm: int, source: str, *, whitelist: str | None = None
+) -> tuple[list[dict[str, Any]], float]:
     _ensure_tesseract()
+    config = f"--psm {psm}"
+    if whitelist:
+        config += f" -c tessedit_char_whitelist={whitelist}"
     data = pytesseract.image_to_data(
         image,
         lang="eng",
-        config="--psm 3",
+        config=config,
         output_type=Output.DICT,
     )
     words: list[dict[str, Any]] = []
@@ -194,11 +205,116 @@ def _run_tesseract_psm3_pass(image: Image.Image) -> tuple[list[dict[str, Any]], 
                 "block_num": int(data["block_num"][idx]),
                 "par_num": int(data["par_num"][idx]),
                 "line_num": int(data["line_num"][idx]),
+                "word_num": int(data["word_num"][idx]),
+                "source": source,
             }
         )
 
     mean_conf = round(sum(confs) / len(confs), 2) if confs else 0.0
     return words, mean_conf
+
+
+def _has_dark_colored_visual_regions(image: Image.Image) -> bool:
+    """Recognize pages with dark saturated cards where high-confidence prose OCR can miss figures."""
+    hsv = image.convert("HSV")
+    saturation = np.asarray(hsv.getchannel("S"))
+    value = np.asarray(hsv.getchannel("V"))
+    colored_dark_fraction = np.logical_and.reduce(
+        (saturation >= 38, value >= 18, value <= 185)
+    ).mean()
+    return float(colored_dark_fraction) >= 0.015
+
+
+def _merge_ocr_words(
+    primary: Sequence[dict[str, Any]], candidates: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Keep PSM 3 ordering and add non-overlapping recovered words with source provenance."""
+    merged = [dict(word) for word in primary]
+    for candidate in candidates:
+        box = tuple(float(candidate[k]) for k in ("left", "top", "right", "bottom"))
+        consumed = False
+        for idx, existing in enumerate(merged):
+            existing_box = tuple(float(existing[k]) for k in ("left", "top", "right", "bottom"))
+            overlaps = _rect_intersects(box, existing_box, margin=1.0) or _rect_intersects(
+                existing_box, box, margin=1.0
+            )
+            if not overlaps:
+                continue
+            same_text = re.sub(r"\W", "", str(existing["text"])).casefold() == re.sub(
+                r"\W", "", str(candidate["text"])
+            ).casefold()
+            cand_conf = float(candidate.get("confidence", 0))
+            old_conf = float(existing.get("confidence", 0))
+            if cand_conf > old_conf + (0.0 if same_text else 5.0):
+                merged[idx] = dict(candidate)
+            # Overlapping alternatives represent the same printed area. Keep the
+            # stronger recognition when clear; never append duplicate figures/words.
+            consumed = True
+            break
+        if not consumed:
+            merged.append(dict(candidate))
+    return merged
+
+
+def run_ocr_with_fallback_detailed(
+    image: Image.Image,
+    *,
+    auto_rotate: bool = False,
+    auto_deskew: bool = False,
+    selective_preprocess: bool = True,
+) -> tuple[list[dict[str, Any]], float, int, dict[str, Any]]:
+    """Use PSM 3 first, then sparse/Otsu OCR only when numeric or layout evidence is weak."""
+    words, confidence, rotation, details = run_ocr_psm3_detailed(
+        image,
+        auto_rotate=auto_rotate,
+        auto_deskew=auto_deskew,
+        selective_preprocess=selective_preprocess,
+    )
+    numeric_count = sum(bool(re.search(r"\d", str(w["text"]))) for w in words)
+    # The numeric gate catches infographic pages whose prose OCR confidence looks healthy.
+    card_like = _has_dark_colored_visual_regions(image)
+    should_recover = (
+        (0 < len(words) < 8 and confidence < 60.0)
+        or (numeric_count < 2 and card_like)
+    )
+    recovered: list[dict[str, Any]] = []
+    methods: list[str] = ["psm3"]
+    if should_recover:
+        sparse, _ = _run_tesseract_pass(image, 11, "tesseract_psm11")
+        strong_text_primary = len(words) >= 8 and confidence >= 80.0
+        if strong_text_primary:
+            sparse = [w for w in sparse if re.search(r"\d|[£$€%]", str(w["text"]))]
+        recovered = _merge_ocr_words(recovered, sparse)
+        methods.append("psm11")
+        from ocr.preprocess_page import binarize_otsu, pil_to_cv2, to_grayscale, cv2_to_pil
+
+        gray = to_grayscale(pil_to_cv2(image))
+        otsu = cv2_to_pil(binarize_otsu(gray))
+        otsu_words, _ = _run_tesseract_pass(otsu, 6, "tesseract_psm6_otsu")
+        if strong_text_primary:
+            otsu_words = [w for w in otsu_words if re.search(r"\d|[£$€%]", str(w["text"]))]
+        recovered = _merge_ocr_words(recovered, otsu_words)
+        methods.append("psm6_otsu")
+
+        # White lettering on dark cards becomes dark foreground after inversion.
+        inverted = ImageOps.invert(otsu.convert("RGB"))
+        contrast_words, _ = _run_tesseract_pass(inverted, 11, "tesseract_psm11_otsu_inverted")
+        if strong_text_primary:
+            contrast_words = [w for w in contrast_words if re.search(r"\d|[£$€%]", str(w["text"]))]
+        recovered = _merge_ocr_words(recovered, contrast_words)
+        methods.append("psm11_otsu_inverted")
+
+        words = _merge_ocr_words(words, recovered)
+        details = {
+            **details,
+            "fallback_methods": methods[1:],
+            "fallback_word_count": len(recovered),
+            "numeric_count_before": numeric_count,
+            "numeric_count_after": sum(bool(re.search(r"\d", str(w["text"]))) for w in words),
+        }
+        confs = [float(w["confidence"]) for w in words if float(w.get("confidence", 0)) > 0]
+        confidence = round(sum(confs) / len(confs), 2) if confs else confidence
+    return words, confidence, rotation, details
 
 
 def _alpha_char_count(words: Sequence[dict[str, Any]]) -> int:

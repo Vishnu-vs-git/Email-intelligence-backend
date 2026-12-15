@@ -7,12 +7,23 @@ export interface KeywordSearchResult {
   contentType: string;
   headingContext: string | null;
   confidence: number | null;
+  extractionMethod?: string | null;
+  sourceCoordinates?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
   rank: number;
   pageNumber: number;
   documentId: string;
   documentName: string;
   tableId?: string | null;
   tableType?: string | null;
+}
+
+export async function strictThenFallback<T>(
+  strict: () => Promise<T[]>,
+  fallback: () => Promise<T[]>
+): Promise<T[]> {
+  const results = await strict();
+  return results.length > 0 ? results : fallback();
 }
 
 export async function searchKeywordChunks(
@@ -34,24 +45,26 @@ export async function searchKeywordChunks(
   const contentType = filters?.contentType ?? null;
   const pageNum = filters?.pageNumber ?? null;
 
-  // Search both English stemmed text + simple exact tokens (for financial codes like 12.2, SoCTE, 2024-25).
-  const results = await prisma.$queryRaw<KeywordSearchResult[]>`
+  const runSearch = (fallback: boolean) => prisma.$queryRaw<KeywordSearchResult[]>`
     SELECT
       dc."id",
       dc."content",
       dc."contentType",
       dc."headingContext",
       dc."confidence",
+      dc."extractionMethod",
+      dc."sourceCoordinates",
+      dc."metadata",
       dc."metadata"->>'table_id' AS "tableId",
       dc."metadata"->>'table_type' AS "tableType",
       (
         ts_rank(
           to_tsvector('english', coalesce(dc."headingContext", '') || ' ' || dc."content"),
-          plainto_tsquery('english', ${query})
+          CASE WHEN ${fallback}::boolean THEN websearch_to_tsquery('english', ${query}) ELSE plainto_tsquery('english', ${query}) END
         ) +
         0.5 * ts_rank(
           to_tsvector('simple', coalesce(dc."headingContext", '') || ' ' || dc."content"),
-          plainto_tsquery('simple', ${query})
+          CASE WHEN ${fallback}::boolean THEN websearch_to_tsquery('simple', ${query}) ELSE plainto_tsquery('simple', ${query}) END
         )
       ) AS "rank",
       dp."pageNumber",
@@ -64,9 +77,9 @@ export async function searchKeywordChunks(
       ON dp."documentId" = d."id"
     WHERE (
         to_tsvector('english', coalesce(dc."headingContext", '') || ' ' || dc."content")
-          @@ plainto_tsquery('english', ${query})
+          @@ CASE WHEN ${fallback}::boolean THEN websearch_to_tsquery('english', ${query}) ELSE plainto_tsquery('english', ${query}) END
         OR to_tsvector('simple', coalesce(dc."headingContext", '') || ' ' || dc."content")
-          @@ plainto_tsquery('simple', ${query})
+          @@ CASE WHEN ${fallback}::boolean THEN websearch_to_tsquery('simple', ${query}) ELSE plainto_tsquery('simple', ${query}) END
       )
       AND (${tenantId}::text IS NULL OR d."tenantId" = ${tenantId}::text)
       AND (${ownerId}::text IS NULL OR d."ownerId" = ${ownerId}::text)
@@ -77,5 +90,7 @@ export async function searchKeywordChunks(
     LIMIT ${limit}
   `;
 
-  return results;
+  // Keep the precision of the original AND query; relax to PostgreSQL's parsed OR
+  // semantics only when strict search found nothing. Scope filters are identical.
+  return strictThenFallback(() => runSearch(false), () => runSearch(true));
 }

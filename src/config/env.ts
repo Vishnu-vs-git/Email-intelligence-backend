@@ -63,6 +63,15 @@ export const env = {
   verificationProvider: (
     process.env.VERIFICATION_PROVIDER || "ollama"
   ).toLowerCase(),
+  rerankProvider: (process.env.RERANK_PROVIDER || "fastembed").toLowerCase(),
+  localRerankerUrl:
+    process.env.LOCAL_RERANKER_URL || "http://127.0.0.1:8001",
+  localRerankerTimeoutMs: Number(
+    process.env.LOCAL_RERANKER_TIMEOUT_MS || 15000
+  ),
+  qaDefaultMaxContextChunks: Number(
+    process.env.QA_DEFAULT_MAX_CONTEXT_CHUNKS || 3
+  ),
   ollamaQwen35Model:
     process.env.OLLAMA_QWEN35_MODEL || "qwen3.5:4b",
   ollamaVerificationTimeoutMs: Number(

@@ -149,3 +149,80 @@ Do not invent information.
 
   return rerankedResults;
 }
+
+const MAX_CONTEXT_CHUNKS = 20;
+
+function getTableGroupKey(chunk: RerankedResult): string | null {
+  if (chunk.tableId) {
+    return `${chunk.documentId}::${chunk.pageNumber}::${chunk.tableId}`;
+  }
+  if (chunk.contentType === "FINANCIAL_TABLE") {
+    return `${chunk.documentId}::${chunk.pageNumber}::financial_table`;
+  }
+  return null;
+}
+
+/**
+ * Selects top reranked chunks up to `baseMaxChunks`, while retaining any
+ * lower-ranked companion financial/sibling table slices from the same table or
+ * page so cross-encoder scoring does not split a multi-chunk table across the
+ * context cutoff.
+ */
+export function selectContextChunksWithSiblingTables(
+  rerankedResults: RerankedResult[],
+  baseMaxChunks: number = 5
+): { selectedChunks: RerankedResult[]; effectiveMaxChunks: number } {
+  const safeBaseMax = Math.max(1, Math.min(baseMaxChunks, MAX_CONTEXT_CHUNKS));
+  const sorted = [...rerankedResults].sort(
+    (a, b) => b.relevanceScore - a.relevanceScore || b.rrfScore - a.rrfScore
+  );
+
+  const selected = sorted.slice(0, safeBaseMax);
+  const selectedIds = new Set(selected.map((c) => c.id));
+  const activeTableKeys = new Set<string>();
+  const activePageKeys = new Set<string>();
+
+  for (const chunk of selected) {
+    const tableKey = getTableGroupKey(chunk);
+    if (tableKey) {
+      activeTableKeys.add(tableKey);
+    }
+    if (
+      chunk.contentType === "FINANCIAL_TABLE" ||
+      chunk.expansionSource === "sibling_table" ||
+      chunk.expansionSource === "metric_keyword"
+    ) {
+      activePageKeys.add(`${chunk.documentId}::${chunk.pageNumber}`);
+    }
+  }
+
+  const maxWithSiblings =
+    safeBaseMax <= 5 ? Math.min(10, safeBaseMax + 5) : MAX_CONTEXT_CHUNKS;
+
+  for (const candidate of sorted.slice(safeBaseMax)) {
+    if (selected.length >= maxWithSiblings) {
+      break;
+    }
+    if (selectedIds.has(candidate.id)) {
+      continue;
+    }
+
+    const candidateTableKey = getTableGroupKey(candidate);
+    const candidatePageKey = `${candidate.documentId}::${candidate.pageNumber}`;
+    const isSiblingMatch =
+      (candidateTableKey !== null && activeTableKeys.has(candidateTableKey)) ||
+      ((candidate.expansionSource === "sibling_table" ||
+        candidate.expansionSource === "metric_keyword") &&
+        activePageKeys.has(candidatePageKey));
+
+    if (isSiblingMatch) {
+      selected.push(candidate);
+      selectedIds.add(candidate.id);
+    }
+  }
+
+  return {
+    selectedChunks: selected,
+    effectiveMaxChunks: selected.length,
+  };
+}

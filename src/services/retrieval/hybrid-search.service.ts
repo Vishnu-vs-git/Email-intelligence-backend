@@ -94,6 +94,9 @@ export interface HybridSearchResult {
   contentType?: string;
   headingContext?: string | null;
   confidence?: number | null;
+  extractionMethod?: string | null;
+  sourceCoordinates?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
   pageNumber: number;
   documentId: string;
   documentName: string;
@@ -116,6 +119,9 @@ export interface TableChunkWithContext {
   contentType: string;
   headingContext: string | null;
   confidence: number | null;
+  extractionMethod?: string | null;
+  sourceCoordinates?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
   pageNumber: number;
   documentId: string;
   documentName: string;
@@ -275,6 +281,9 @@ async function defaultFetchSiblingTableChunks(
       sib."contentType",
       sib."headingContext",
       sib."confidence",
+      sib."extractionMethod",
+      sib."sourceCoordinates",
+      sib."metadata",
       dp."pageNumber"::int AS "pageNumber",
       d."id"::text AS "documentId",
       d."originalName" AS "documentName"
@@ -359,6 +368,9 @@ export async function hybridSearch(
       contentType: result.contentType,
       headingContext: result.headingContext,
       confidence: result.confidence,
+      extractionMethod: result.extractionMethod,
+      sourceCoordinates: result.sourceCoordinates,
+      metadata: result.metadata,
       pageNumber: result.pageNumber,
       documentId: result.documentId,
       documentName: result.documentName,
@@ -383,6 +395,9 @@ export async function hybridSearch(
         contentType: result.contentType,
         headingContext: result.headingContext,
         confidence: result.confidence,
+        extractionMethod: result.extractionMethod,
+        sourceCoordinates: result.sourceCoordinates,
+        metadata: result.metadata,
         pageNumber: result.pageNumber,
         documentId: result.documentId,
         documentName: result.documentName,
@@ -454,6 +469,9 @@ export async function hybridSearch(
           contentType: sib.contentType,
           headingContext: sib.headingContext,
           confidence: sib.confidence,
+          extractionMethod: sib.extractionMethod,
+          sourceCoordinates: sib.sourceCoordinates,
+          metadata: sib.metadata,
           pageNumber: sib.pageNumber,
           documentId: sib.documentId,
           documentName: sib.documentName,
@@ -507,6 +525,9 @@ export async function hybridSearch(
               contentType: res.contentType,
               headingContext: res.headingContext,
               confidence: res.confidence,
+              extractionMethod: res.extractionMethod,
+              sourceCoordinates: res.sourceCoordinates,
+              metadata: res.metadata,
               pageNumber: res.pageNumber,
               documentId: res.documentId,
               documentName: res.documentName,
@@ -567,6 +588,9 @@ export async function hybridSearch(
             contentType: res.contentType,
             headingContext: res.headingContext,
             confidence: res.confidence,
+              extractionMethod: res.extractionMethod,
+              sourceCoordinates: res.sourceCoordinates,
+              metadata: res.metadata,
             pageNumber: res.pageNumber,
             documentId: res.documentId,
             documentName: res.documentName,
@@ -613,6 +637,9 @@ export async function hybridSearch(
           contentType: sib.contentType,
           headingContext: sib.headingContext,
           confidence: sib.confidence,
+          extractionMethod: sib.extractionMethod,
+          sourceCoordinates: sib.sourceCoordinates,
+          metadata: sib.metadata,
           pageNumber: sib.pageNumber,
           documentId: sib.documentId,
           documentName: sib.documentName,

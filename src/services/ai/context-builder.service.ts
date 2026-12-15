@@ -11,6 +11,9 @@ export interface ContextSource {
   tableType?: string | null;
   headingContext?: string | null;
   confidence?: number | null;
+  extractionMethod?: string | null;
+  sourceCoordinates?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
   snippet?: string;
 }
 
@@ -65,6 +68,9 @@ export function buildContext(
     tableType: detectTableCategory(chunk),
     headingContext: chunk.headingContext ?? null,
     confidence: chunk.confidence ?? null,
+    extractionMethod: chunk.extractionMethod ?? null,
+    sourceCoordinates: chunk.sourceCoordinates ?? null,
+    metadata: chunk.metadata ?? null,
     snippet: chunk.content.slice(0, 260).replace(/\s+/g, " ").trim(),
   }));
 
@@ -85,12 +91,22 @@ export function buildContext(
         chunk.confidence !== null && chunk.confidence !== undefined
           ? `\nExtraction Confidence: ${chunk.confidence}%`
           : "";
+      const infographicMeta =
+        cType === "INFOGRAPHIC" && chunk.metadata
+          ? `\nInfographic KPI Metadata: ${JSON.stringify(chunk.metadata)}`
+          : "";
+      const coordinates = chunk.sourceCoordinates
+        ? `\nSource Coordinates: ${JSON.stringify(chunk.sourceCoordinates)}`
+        : "";
+      const method = chunk.extractionMethod
+        ? `\nExtraction Method: ${chunk.extractionMethod}`
+        : "";
 
       return `
 <source id="${sourceId}">
 Document: ${chunk.documentName}
 Page: ${chunk.pageNumber}
-Content Type: ${cType}${tableMeta}${tableIdLine}${heading}${conf}
+Content Type: ${cType}${tableMeta}${tableIdLine}${heading}${conf}${method}${coordinates}${infographicMeta}
 Relevance Score: ${chunk.relevanceScore}
 
 Content:

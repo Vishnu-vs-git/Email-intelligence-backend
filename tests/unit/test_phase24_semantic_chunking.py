@@ -28,6 +28,32 @@ PDF_PATH = (
 
 
 class TestPhase24SemanticChunking(unittest.TestCase):
+    def test_infographic_kpis_create_visual_evidence_chunks(self):
+        result = {
+            "document_metadata": {"document_id": "visual-fixture", "file_name": "fixture.pdf"},
+            "pages": [{
+                "page_number": 7,
+                "printed_page_number": "7",
+                "status": "COMPLETED",
+                "narrative": {"blocks": [], "extraction_method": "pymupdf", "average_confidence": 100},
+                "classification": {"evidence": {"infographic": {"kpis": [{
+                    "metric_label": "GDP growth", "value": "1.3%", "unit": "percent",
+                    "reporting_period": "2024-25", "page_number": 7,
+                    "bbox": [100, 200, 400, 280], "ocr_confidence": 92,
+                    "extraction_method": "tesseract_psm11",
+                }]}}},
+                "tables": [], "charts": [], "images": [],
+            }],
+        }
+        chunks = chunk_reconstructed_document(result)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0]["content_type"], "INFOGRAPHIC")
+        self.assertIn("GDP growth", chunks[0]["content"])
+        self.assertIn("1.3%", chunks[0]["content"])
+        self.assertIn("2024-25", chunks[0]["content"])
+        self.assertEqual(chunks[0]["source_coordinates"]["bbox"], [100, 200, 400, 280])
+        self.assertEqual(chunks[0]["extraction_method"], "tesseract_psm11")
+
     def test_01_sentence_splitter_protects_abbreviations_decimals_and_parens(self):
         prose = (
             "Dr. Smith reviewed Fig. 12.2 (see U.K. Gov. Note 4.5? "
@@ -309,7 +335,7 @@ class TestPhase24SemanticChunking(unittest.TestCase):
             )
             chunks = res["chunks"]
             self.assertGreater(len(chunks), 0)
-            allowed_types = {"NARRATIVE", "FINANCIAL_TABLE", "CHART", "IMAGE"}
+            allowed_types = {"NARRATIVE", "FINANCIAL_TABLE", "CHART", "IMAGE", "INFOGRAPHIC"}
             for ch in chunks:
                 self.assertIn(ch["content_type"], allowed_types)
                 self.assertTrue(ch["content"].strip())

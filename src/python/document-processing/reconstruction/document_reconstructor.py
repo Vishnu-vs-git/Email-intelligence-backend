@@ -20,6 +20,7 @@ if str(TABLES_DIR) not in sys.path:
 
 from charts.chart_extractor import extract_page_charts  # noqa: E402
 from extraction.image_extractor import extract_page_images  # noqa: E402
+from extraction.infographic_regions import extract_vector_kpi_tokens  # noqa: E402
 from extraction.narrative_extractor import (  # noqa: E402
     extract_narrative_content,
     normalize_page_orientation_and_skew,
@@ -27,7 +28,7 @@ from extraction.narrative_extractor import (  # noqa: E402
     render_page_image,
     rotate_pixel_bbox,
     run_hybrid_region_ocr,
-    run_ocr_psm3_detailed,
+    run_ocr_with_fallback_detailed,
 )
 from extraction.page_classifier import _detect_financial_table_signal, classify_page  # noqa: E402
 from extraction.pdf_inspector import RENDER_DPI, inspect_page  # noqa: E402
@@ -342,6 +343,7 @@ def process_pdf_document(
                 # 3. Extract tokens cleanly: native PyMuPDF, hybrid region OCR, or full-page OCR.
                 hybrid_region_words: list[dict[str, Any]] = []
                 hybrid_region_summaries: list[dict[str, Any]] = []
+                vector_kpi_words: list[dict[str, Any]] = []
                 prep_details: dict[str, Any] | None = None
                 skew_angle = 0.0
 
@@ -359,6 +361,34 @@ def process_pdf_document(
                         )
                         if hybrid_region_words:
                             layout_tokens = layout_tokens + hybrid_region_words
+                    if page_image is not None and inspection.get("drawing_count", 0) >= 40:
+                        vector_kpi_words = (
+                            extract_vector_kpi_tokens(page, page_image, dpi=dpi)
+                        )
+                    # Vector infographics often expose their captions as native text while
+                    # outlined/embedded figures remain invisible to PyMuPDF text extraction.
+                    if page_image is not None and inspection.get("drawing_count", 0) >= 40:
+                        token_heights = sorted(float(t["bottom"]) - float(t["top"]) for t in layout_tokens)
+                        median_token_height = token_heights[len(token_heights) // 2] if token_heights else 0.0
+                        native_numeric = sum(
+                            any(ch.isdigit() for ch in str(t["text"]))
+                            and float(t["bottom"]) - float(t["top"]) >= median_token_height * 1.45
+                            for t in layout_tokens
+                        )
+                        native_alpha = sum(any(ch.isalpha() for ch in str(t["text"])) for t in layout_tokens)
+                        if native_numeric < 6 and native_alpha >= 6:
+                            visual_words, visual_conf, _rot, prep_details = run_ocr_with_fallback_detailed(
+                                page_image, selective_preprocess=True
+                            )
+                            for word in visual_words:
+                                box = tuple(float(word[k]) for k in ("left", "top", "right", "bottom"))
+                                if any(
+                                    _rect_overlap_ratio(box, tuple(float(t[k]) for k in ("left", "top", "right", "bottom"))) >= 0.45
+                                    for t in layout_tokens
+                                ):
+                                    continue
+                                layout_tokens.append(word)
+                            ocr_conf = visual_conf
                 else:
                     assert page_image is not None
                     pre_w, pre_h = float(page_image.width), float(page_image.height)
@@ -384,12 +414,16 @@ def process_pdf_document(
                     inspection["skew_angle"] = skew_angle
                     inspection["orientation_details"] = orient_meta
 
-                    layout_tokens, ocr_conf, _unused_rot, prep_details = run_ocr_psm3_detailed(
+                    layout_tokens, ocr_conf, _unused_rot, prep_details = run_ocr_with_fallback_detailed(
                         page_image,
                         auto_rotate=False,
                         auto_deskew=False,
                         selective_preprocess=True,
                     )
+                    if inspection.get("drawing_count", 0) >= 40:
+                        vector_kpi_words = (
+                            extract_vector_kpi_tokens(page, page_image, dpi=dpi)
+                        )
 
                 # 4. Extract chart candidates anchored by Figure/Chart titles.
                 page_charts = (
@@ -406,8 +440,8 @@ def process_pdf_document(
 
                 # 5. Classify page multi-label content types.
                 classification = classify_page(
-                    inspection=inspection,
-                    tokens=layout_tokens,
+                    inspection={**inspection, "page_number": page_num},
+                    tokens=layout_tokens + vector_kpi_words,
                     images=page_images,
                     charts=page_charts,
                 )

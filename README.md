@@ -100,6 +100,10 @@ backend/
 ├── prisma/
 │   ├── schema.prisma                  # Email, EmailUploadOccurrence, Attachment, Document, Pages, Chunks, Tables, Charts, Images, Jobs
 │   └── migrations/                    # 11 Prisma SQL migrations
+├── local-reranker/                    # Standalone Python FastAPI FastEmbed CPU reranker sidecar (port 8001)
+│   ├── app/                           # main.py, reranker.py, config.py, schemas.py
+│   ├── scripts/                       # test_reranker.py
+│   └── requirements.txt
 ├── scripts/                           # Operational, migration, backup, benchmark, and isolated E2E scripts
 │   ├── backup-gemini-embeddings.ts
 │   ├── migrate-gemini-to-ollama.ts
@@ -126,7 +130,7 @@ backend/
     │   ├── document/                  # document-processing.service.ts, document-inventory.service.ts
     │   ├── email/                     # email-upload.service.ts, email-parser.service.ts, attachment-extraction.service.ts
     │   ├── embedding/                 # embedding.service.ts, ollama-embedding.service.ts, vector.service.ts, migration & guard services
-    │   ├── retrieval/                 # vector-search, keyword-search, hybrid-search, reranking, fallback-reranking
+    │   ├── retrieval/                 # vector-search, keyword-search, hybrid-search, fastembed-reranking, reranking, fallback-reranking
     │   ├── security/                  # attachment-security.service.ts, clamav.service.ts, file-hash.service.ts, file-validation.service.ts
     │   └── storage/                   # quarantine.service.ts, attachment-quarantine.service.ts, approved-storage.service.ts
     ├── validators/                    # question.validator.ts (Zod schema)
@@ -443,6 +447,11 @@ GEMINI_GENERATION_MODEL=gemini-3.8-flash
 # GEMINI_EMBEDDING_MODEL=gemini-embedding-001
 # GEMINI_EMBEDDING_DIMENSIONS=768
 
+# Local FastEmbed Reranker Sidecar (Primary Reranking)
+RERANK_PROVIDER=fastembed
+LOCAL_RERANKER_URL=http://127.0.0.1:8001
+LOCAL_RERANKER_TIMEOUT_MS=15000
+
 # Optional Answer Generation & Experimental Ollama Overrides
 # QA_ALLOW_OLLAMA_FALLBACK=false
 # RETRIEVAL_PAUSED=false
@@ -480,11 +489,22 @@ Ensure the `vector` extension is enabled in your target PostgreSQL database, the
 npm run db:deploy
 ```
 
-### 4. Python Virtual Environment
+### 4. Python Virtual Environments
+
+Document processing worker environment:
 
 ```powershell
 cd src/python/document-processing
 python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+Local FastEmbed reranker sidecar environment (`backend/local-reranker/`):
+
+```powershell
+cd backend/local-reranker
+py -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
@@ -500,8 +520,15 @@ ollama pull nomic-embed-text
 ## 24. Running the Backend Locally
 
 1. Start PostgreSQL, Redis, and Ollama.
-2. Ensure `.env` is configured (with `REQUIRE_AUTH=false` for local operator mode with the frontend).
-3. Start the API server (which automatically starts all four BullMQ workers when Redis is reachable):
+2. Ensure `.env` is configured (with `REQUIRE_AUTH=false` for local operator mode with the frontend, and `RERANK_PROVIDER=fastembed`, `LOCAL_RERANKER_URL=http://127.0.0.1:8001`).
+3. Start the standalone FastEmbed Python sidecar (separate process on port `8001`; if stopped, the backend automatically uses `fallbackRerankChunks()`):
+
+```powershell
+cd backend/local-reranker
+.\venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8001
+```
+
+4. Start the Node.js API server (which automatically starts all four BullMQ workers when Redis is reachable):
 
 ```bash
 cd backend

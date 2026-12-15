@@ -117,6 +117,101 @@ def _create_phase21_fixture_pdf(target: Path) -> None:
 
 
 class TestPhase21InspectionClassification(unittest.TestCase):
+    def test_kpi_card_layout_is_preserved_as_infographic_evidence(self):
+        tokens = []
+        for x, value, label in (
+            (250, "1.3%", "GDP growth"),
+            (950, "2.4%", "CPI inflation"),
+            (1650, "£65bn", "Total Managed Expenditure"),
+        ):
+            tokens.extend([
+                {"text": value, "left": x, "top": 900, "right": x + 190, "bottom": 970, "confidence": 91.0, "source": "tesseract_psm11"},
+                {"text": label, "left": x - 20, "top": 990, "right": x + 300, "bottom": 1018, "confidence": 96.0},
+                {"text": "2024-25", "left": x, "top": 1030, "right": x + 120, "bottom": 1058, "confidence": 95.0},
+            ])
+        result = classify_page(
+            inspection={"pixel_width": 2550, "pixel_height": 3300, "page_number": 7, "drawing_count": 75},
+            tokens=tokens,
+            images=[],
+            charts=[],
+        )
+        self.assertIn("INFOGRAPHIC", result["labels"])
+        self.assertNotIn("FINANCIAL_TABLE", result["labels"])
+        kpis = result["evidence"]["infographic"]["kpis"]
+        self.assertEqual(len(kpis), 3)
+        self.assertEqual(kpis[0]["value"], "1.3%")
+        self.assertEqual(kpis[0]["unit"], "percent")
+        self.assertEqual(kpis[0]["reporting_period"], "2024-25")
+        self.assertEqual(kpis[0]["page_number"], 7)
+        self.assertEqual(kpis[0]["extraction_method"], "tesseract_psm11")
+        self.assertEqual(kpis[2]["unit"], "GBP billion")
+
+    def test_vector_badge_values_stay_with_their_row_label_and_period(self):
+        def token(text, x, y, *, region=None, label=False, source="tesseract_psm3"):
+            item = {
+                "text": text, "left": x, "top": y, "right": x + max(20, len(text) * 12),
+                "bottom": y + 24, "confidence": 92.0, "source": source,
+            }
+            if region:
+                item.update({
+                    "visual_region_id": region,
+                    "visual_region_kind": "kpi_badge",
+                    "visual_region_bbox": [x - 250, y - 90, x + 20, y + 120],
+                })
+            if label:
+                item["visual_label"] = True
+            return item
+
+        tokens = [
+            token("GDP", 250, 520, region="current", label=True, source="tesseract_vector_label_psm11"),
+            token("per", 300, 520, region="current", label=True, source="tesseract_vector_label_psm11"),
+            token("capita", 350, 520, region="current", label=True, source="tesseract_vector_label_psm11"),
+            token("growth", 420, 520, region="current", label=True, source="tesseract_vector_label_psm11"),
+            token("0.4%", 620, 600, region="current", source="tesseract_vector_badge_psm10"),
+            token("2024-25", 600, 470),
+            token("GDP", 250, 820, region="prior", label=True, source="tesseract_vector_label_psm11"),
+            token("per", 300, 820, region="prior", label=True, source="tesseract_vector_label_psm11"),
+            token("capita", 350, 820, region="prior", label=True, source="tesseract_vector_label_psm11"),
+            token("growth", 420, 820, region="prior", label=True, source="tesseract_vector_label_psm11"),
+            token("-0.9%", 620, 900, region="prior", source="tesseract_vector_badge_psm10"),
+            token("2023-24", 600, 770),
+            token("99%", 1800, 1300),  # Nearby page text must not become a KPI.
+        ]
+        result = classify_page(
+            inspection={"pixel_width": 2550, "pixel_height": 3300, "page_number": 18, "drawing_count": 300, "requires_ocr": True},
+            tokens=tokens,
+            images=[],
+            charts=[],
+        )
+        kpis = result["evidence"]["infographic"]["kpis"]
+        self.assertEqual(len(kpis), 2)
+        self.assertEqual([(k["value"], k["reporting_period"]) for k in kpis], [("0.4%", "2024-25"), ("-0.9%", "2023-24")])
+        self.assertTrue(all(k["metric_label"] == "GDP per capita growth" for k in kpis))
+        self.assertTrue(all(k["unit"] == "percent" and k["bbox"] for k in kpis))
+        self.assertTrue(all(k["extraction_method"] == "tesseract_vector_badge_psm10" for k in kpis))
+
+    def test_vector_card_numeric_tokens_keep_currency_unit_and_exclude_period_as_value(self):
+        common = {"visual_region_id": "card-total", "visual_region_kind": "kpi_card", "visual_region_bbox": [100, 100, 400, 500]}
+        tokens = [
+            {**common, "text": "£65bn", "left": 200, "top": 180, "right": 330, "bottom": 230, "confidence": 91, "source": "tesseract_vector_card_numeric_psm6"},
+            {**common, "text": "Total", "left": 130, "top": 290, "right": 210, "bottom": 320, "confidence": 94, "source": "tesseract_vector_card_psm11"},
+            {**common, "text": "Managed", "left": 130, "top": 325, "right": 230, "bottom": 355, "confidence": 94, "source": "tesseract_vector_card_psm11"},
+            {**common, "text": "Expenditure", "left": 130, "top": 360, "right": 280, "bottom": 390, "confidence": 94, "source": "tesseract_vector_card_psm11"},
+            {**common, "text": "2024-25", "left": 200, "top": 400, "right": 300, "bottom": 430, "confidence": 94, "source": "tesseract_vector_card_numeric_psm6"},
+        ]
+        result = classify_page(
+            inspection={"pixel_width": 2550, "pixel_height": 3300, "page_number": 7, "drawing_count": 75, "requires_ocr": True},
+            tokens=tokens,
+            images=[],
+            charts=[],
+        )
+        kpis = result["evidence"]["infographic"]["kpis"]
+        self.assertEqual(len(kpis), 1)
+        self.assertEqual(kpis[0]["value"], "£65bn")
+        self.assertEqual(kpis[0]["unit"], "GBP billion")
+        self.assertEqual(kpis[0]["reporting_period"], "2024-25")
+        self.assertEqual(kpis[0]["metric_label"], "Total Managed Expenditure")
+
     def test_01_late_page_corruption_detection(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)

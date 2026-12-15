@@ -24,6 +24,9 @@ export interface VectorSearchResult {
   contentType: string;
   headingContext: string | null;
   confidence: number | null;
+  extractionMethod?: string | null;
+  sourceCoordinates?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
   distance: number;
   pageNumber: number;
   documentId: string;
@@ -93,6 +96,9 @@ async function fetchSimilarRowsFromDb(
       dc."contentType",
       dc."headingContext",
       dc."confidence",
+      dc."extractionMethod",
+      dc."sourceCoordinates",
+      dc."metadata",
       dc."metadata"->>'table_id' AS "tableId",
       dc."metadata"->>'table_type' AS "tableType",
       dp."pageNumber",

@@ -7,6 +7,10 @@ import {
   verifyEvidenceWithQwen35,
 } from "../../src/services/ai/ollama-qwen35-answer-generation.test-service.js";
 import { OllamaAnswerValidationError } from "../../src/services/ai/ollama-answer-generation.test-service.js";
+import {
+  buildOllamaAnswerPrompt,
+  parseAndValidateOllamaAnswerOutput,
+} from "../../src/services/ai/ollama-answer-generation.test-service.js";
 import { answerQuestion, resolveAnswerProvider } from "../../src/services/ai/question-answering.service.js";
 import {
   resolveVerificationProvider,
@@ -51,6 +55,141 @@ ${content}
     totalChunks: 1,
   };
 }
+
+function makeKpiContext(
+  records: Array<{
+    label: string;
+    value: string;
+    unit: string | null;
+    period: string | null;
+    page: number;
+  }>
+): BuiltContext {
+  const sources = records.map((record, index) => ({
+    sourceId: `S${index + 1}`,
+    documentId: "isolated-test-document",
+    documentName: "Financial.pdf",
+    pageNumber: record.page,
+    relevanceScore: 100 - index,
+    contentType: "INFOGRAPHIC",
+    confidence: 95,
+    extractionMethod: "tesseract_psm3",
+    sourceCoordinates: { bbox: [1, 2, 3, 4] },
+    metadata: {
+      document_id: "source-document-id",
+      metric_label: record.label,
+      value: record.value,
+      unit: record.unit,
+      reporting_period: record.period,
+    },
+    snippet: `${record.label}: ${record.value}`,
+  }));
+  const contextText = records.map((record, index) => `
+<source id="S${index + 1}">
+Document: Financial.pdf
+Page: ${record.page}
+Content Type: INFOGRAPHIC
+Extraction Confidence: 95%
+Extraction Method: tesseract_psm3
+Source Coordinates: {"bbox":[1,2,3,4]}
+Infographic KPI Metadata: ${JSON.stringify(sources[index].metadata)}
+
+Content:
+[Infographic KPI] Metric: ${record.label}; Value: ${record.value}; Unit: ${record.unit ?? "not printed"}${record.period ? `; Reporting period: ${record.period}` : ""}
+</source>`).join("\n");
+  return { contextText, sources, totalChunks: sources.length };
+}
+
+function parseKpiAnswer(
+  answer: string,
+  context: BuiltContext,
+  question: string,
+  citations = context.sources.map((source) => source.sourceId)
+) {
+  return parseAndValidateOllamaAnswerOutput(JSON.stringify({
+    answer,
+    citations,
+    insufficientEvidence: false,
+    calculations: [],
+  }), context, question);
+}
+
+test("infographic prompt exposes structured KPI records and requires requested periods", () => {
+  const context = makeKpiContext([
+    { label: "GDP growth", value: "1.3%", unit: "percent", period: "2024-25", page: 7 },
+  ]);
+  const prompt = buildOllamaAnswerPrompt("What was GDP growth in 2024–25?", context);
+  assert.match(prompt.system, /explicitly repeat that period/i);
+  assert.match(prompt.system, /value-period pair/i);
+  assert.match(prompt.user, /INFOGRAPHIC KPI EVIDENCE INDEX/);
+  assert.match(prompt.user, /"reporting_period":"2024-25"/);
+  assert.match(prompt.user, /"physical_page":7/);
+});
+
+test("infographic answer validation rejects an omitted requested period", () => {
+  const context = makeKpiContext([
+    { label: "GDP growth", value: "1.3%", unit: "percent", period: "2024-25", page: 7 },
+  ]);
+  const parsed = parseKpiAnswer(
+    "GDP growth was 1.3% [S1].",
+    context,
+    "What was GDP growth in 2024–25?"
+  );
+  assert.ok(parsed.validationErrors.some((error) => /omitted.*2024-25/i.test(error)));
+});
+
+test("answer sources contain only valid source IDs cited inline", () => {
+  const context = makeKpiContext([
+    { label: "GDP growth", value: "1.3%", unit: "percent", period: "2024-25", page: 7 },
+    { label: "GDP per capita growth", value: "0.4%", unit: "percent", period: "2024-25", page: 18 },
+  ]);
+  const parsed = parseAndValidateOllamaAnswerOutput(JSON.stringify({
+    answer: "GDP growth was 1.3% in 2024-25 [S1].",
+    citations: ["S1", "S2"],
+    insufficientEvidence: false,
+    calculations: [],
+  }), context, "What was GDP growth in 2024-25?");
+  assert.deepEqual(parsed.validationErrors, []);
+  assert.deepEqual(parsed.citations, ["S1"]);
+  assert.deepEqual(parsed.citedSources.map((source) => source.pageNumber), [7]);
+});
+
+test("infographic answer validation preserves comparison value-period pairs", () => {
+  const context = makeKpiContext([
+    { label: "GDP per capita growth", value: "-0.9%", unit: "percent", period: "2023-24", page: 18 },
+    { label: "GDP per capita growth", value: "0.4%", unit: "percent", period: "2024-25", page: 18 },
+  ]);
+  const question = "Compare GDP per capita growth in 2023–24 and 2024–25.";
+  const parsed = parseKpiAnswer(
+    "GDP per capita growth was -0.9% in 2023-24 [S1] and 0.4% in 2024-25 [S2].",
+    context,
+    question
+  );
+  assert.deepEqual(parsed.validationErrors, []);
+
+  const swapped = parseKpiAnswer(
+    "GDP per capita growth was 0.4% in 2023-24 [S1] and -0.9% in 2024-25 [S2].",
+    context,
+    question
+  );
+  assert.ok(swapped.validationErrors.some((error) => /different period's value/i.test(error)));
+});
+
+test("infographic answer validation allows null periods but rejects invented periods", () => {
+  const context = makeKpiContext([
+    { label: "Total Managed Expenditure", value: "£65bn", unit: "GBP billion", period: null, page: 7 },
+  ]);
+  const question = "What was Total Managed Expenditure?";
+  const accurate = parseKpiAnswer("Total Managed Expenditure was £65bn [S1].", context, question);
+  assert.deepEqual(accurate.validationErrors, []);
+
+  const invented = parseKpiAnswer(
+    "Total Managed Expenditure was £65bn in 2024-25 [S1].",
+    context,
+    question
+  );
+  assert.ok(invented.validationErrors.some((error) => /no printed period/i.test(error)));
+});
 
 test("generateAnswerWithQwen35 targets qwen3.5:4b, disables think by default, and parses valid output", async () => {
   const context = makeSampleContext();

@@ -50,6 +50,163 @@ def _rect_overlap_fraction(box_a: Sequence[float], box_b: Sequence[float]) -> fl
     return inter / area_a
 
 
+def _extract_kpi_visual_evidence(
+    tokens: Sequence[dict[str, Any]], page_number: int
+) -> list[dict[str, Any]]:
+    """Pair prominent numeric tokens with nearby caption text on card-style layouts."""
+    vector_tokens = [t for t in tokens if t.get("visual_region_id")]
+    if vector_tokens:
+        by_region: dict[str, list[dict[str, Any]]] = {}
+        for token in vector_tokens:
+            by_region.setdefault(str(token["visual_region_id"]), []).append(token)
+        vector_evidence: list[dict[str, Any]] = []
+        value_re = re.compile(r"(?:[£$€]\s*)?[-+]?\d[\d,.]*(?:\s*%|\s*(?:bn|billion))?", re.I)
+        year_re = re.compile(r"20\d{2}")
+        explicit_period_re = re.compile(r"20\d{2}\s*(?:-|\u2013|/)\s*\d{2,4}")
+        for region_id, region_tokens in by_region.items():
+            kind = str(region_tokens[0].get("visual_region_kind", ""))
+            value_tokens = [
+                t for t in region_tokens
+                if value_re.fullmatch(re.sub(r"^[^\d+-]+", "", str(t.get("text", "")).strip()))
+                and re.search(r"\d", str(t.get("text", "")))
+                and not explicit_period_re.search(str(t.get("text", "")).strip())
+                and not year_re.fullmatch(str(t.get("text", "")).strip())
+                and not t.get("visual_label")
+            ]
+            for value in value_tokens:
+                raw_value = str(value["text"]).replace(" ", "")
+                if raw_value.startswith(("\uFFFD", "Â£")):
+                    raw_value = "\u00a3" + re.sub(r"^[^\d+-]+", "", raw_value)
+                vx = (float(value["left"]) + float(value["right"])) / 2
+                vy = (float(value["top"]) + float(value["bottom"])) / 2
+                region_box = value.get("visual_region_bbox") or [value["left"], value["top"], value["right"], value["bottom"]]
+                if kind == "kpi_card":
+                    associated = region_tokens
+                    periods = [t for t in associated if explicit_period_re.search(str(t.get("text", "")))]
+                else:
+                    # A badge belongs to the caption directly to its left on the
+                    # same row, with the period header immediately above its column.
+                    associated = [t for t in region_tokens if t.get("visual_label")]
+                    periods = [
+                        t for t in tokens
+                        if explicit_period_re.search(str(t.get("text", ""))) or year_re.fullmatch(str(t.get("text", "")).strip())
+                        and float(region_box[1]) - 420 <= (float(t["top"]) + float(t["bottom"])) / 2 < float(region_box[1])
+                        and abs(((float(t["left"]) + float(t["right"])) / 2) - vx) <= 330
+                    ]
+                period_token = min(
+                    periods,
+                    key=lambda t: abs(((float(t["left"]) + float(t["right"])) / 2) - vx)
+                    + abs(((float(t["top"]) + float(t["bottom"])) / 2) - float(region_box[1])),
+                    default=None,
+                )
+                reporting_period = None
+                if period_token is not None:
+                    period_match = explicit_period_re.search(str(period_token.get("text", "")))
+                    year_match = year_re.search(str(period_token.get("text", "")))
+                    reporting_period = period_match.group(0) if period_match else (year_match.group(0) if year_match else str(period_token["text"]))
+                label_tokens = [
+                    t for t in associated
+                    if not explicit_period_re.search(str(t.get("text", "")))
+                    and (t.get("visual_label") or not value_re.fullmatch(re.sub(r"^[^\d+-]+", "", str(t.get("text", "")).strip())))
+                ]
+                label_tokens = [
+                    t for t in label_tokens
+                    if float(t.get("confidence", 0)) >= 35
+                    and str(t.get("text", "")).strip().lower() not in {"n", "nn", "bb", "b", "in"}
+                ]
+                label = " ".join(str(t["text"]) for t in sorted(
+                    label_tokens,
+                    key=(
+                        (lambda t: (t.get("block_num", 0), t.get("par_num", 0), t.get("line_num", 0), t.get("word_num", 0)))
+                        if kind == "kpi_badge"
+                        else (lambda t: (t["top"], t["left"]))
+                    ),
+                ))
+                label = re.sub(r"\binflation\s+CPI\b", "CPI inflation", label, flags=re.I)
+                label = re.sub(r"\bcapita\s+GDP\s+per\s+growth\b", "GDP per capita growth", label, flags=re.I)
+                label = re.sub(r"\s+\(%\)", "", label)
+                label = re.sub(r"\(RHDI\)\s+capita\s+per", "per capita (RHDI)", label, flags=re.I)
+                if not label:
+                    continue
+                raw = str(value["text"])
+                unit = (
+                    "GBP billion" if re.search(r"(?:£|Â£|Ã‚Â£)", raw) and re.search(r"bn|billion", raw, re.I)
+                    else "GBP" if re.search(r"(?:£|Â£|Ã‚Â£)", raw)
+                    else "USD" if "$" in raw else "EUR" if "€" in raw
+                    else "percent" if "%" in raw else None
+                )
+                if re.search(r"bn|billion", raw, re.I):
+                    unit = "GBP billion"
+                bbox_items = [value, *label_tokens]
+                if period_token:
+                    bbox_items.append(period_token)
+                vector_evidence.append({
+                    "metric_label": label,
+                    "value": raw_value,
+                    "unit": unit,
+                    "reporting_period": reporting_period,
+                    "page_number": page_number,
+                    "bbox": [
+                        min(float(t["left"]) for t in bbox_items),
+                        min(float(t["top"]) for t in bbox_items),
+                        max(float(t["right"]) for t in bbox_items),
+                        max(float(t["bottom"]) for t in bbox_items),
+                    ],
+                    "ocr_confidence": value.get("confidence"),
+                    "extraction_method": value.get("source", "tesseract_vector_region"),
+                })
+        if vector_evidence:
+            return vector_evidence
+
+    heights = sorted(float(t["bottom"]) - float(t["top"]) for t in tokens if float(t["bottom"]) > float(t["top"]))
+    median_height = heights[len(heights) // 2] if heights else 0.0
+    if median_height <= 0:
+        return []
+    numeric = [t for t in tokens if re.search(r"\d", str(t.get("text", "")))
+               and float(t["bottom"]) - float(t["top"]) >= median_height * 1.8]
+    if len(numeric) < 2:
+        return []
+    evidence: list[dict[str, Any]] = []
+    for value in numeric:
+        vx = (float(value["left"]) + float(value["right"])) / 2
+        vy = (float(value["top"]) + float(value["bottom"])) / 2
+        nearby = [t for t in tokens if t is not value and any(ch.isalpha() for ch in str(t.get("text", "")))
+                  and abs((float(t["left"]) + float(t["right"])) / 2 - vx) <= max(180, median_height * 14)
+                  and abs((float(t["top"]) + float(t["bottom"])) / 2 - vy) <= max(150, median_height * 12)]
+        if not nearby:
+            continue
+        period = next((str(t["text"]) for t in tokens
+                       if re.search(r"20\d{2}\s*[-–/]\s*\d{2,4}", str(t.get("text", "")))
+                       and abs((float(t["left"]) + float(t["right"])) / 2 - vx) <= max(240, median_height * 18)
+                       and abs((float(t["top"]) + float(t["bottom"])) / 2 - vy) <= max(180, median_height * 15)), None)
+        nearby = [t for t in nearby if not re.search(r"20\d{2}\s*[-–/]\s*\d{2,4}", str(t.get("text", "")))]
+        nearby.sort(key=lambda t: (abs((float(t["left"]) + float(t["right"])) / 2 - vx)
+                                   + abs((float(t["top"]) + float(t["bottom"])) / 2 - vy)))
+        label_tokens = nearby[:8]
+        bbox = [min(float(t["left"]) for t in [value, *label_tokens]),
+                min(float(t["top"]) for t in [value, *label_tokens]),
+                max(float(t["right"]) for t in [value, *label_tokens]),
+                max(float(t["bottom"]) for t in [value, *label_tokens])]
+        evidence.append({
+            "metric_label": " ".join(str(t["text"]) for t in sorted(label_tokens, key=lambda x: (x["top"], x["left"]))),
+            "value": str(value["text"]),
+            "unit": (
+                "GBP billion" if re.search(r"(?:Â£|£)", str(value["text"])) and re.search(r"bn|billion", str(value["text"]), re.I)
+                else "GBP" if re.search(r"(?:Â£|£)", str(value["text"]))
+                else "USD" if "$" in str(value["text"])
+                else "EUR" if "€" in str(value["text"])
+                else "percent" if "%" in str(value["text"])
+                else None
+            ),
+            "reporting_period": period,
+            "page_number": page_number,
+            "bbox": bbox,
+            "ocr_confidence": value.get("confidence"),
+            "extraction_method": value.get("source", "native_token_layout"),
+        })
+    return evidence
+
+
 def _detect_financial_table_signal(
     tokens: Sequence[dict[str, Any]],
     image_width: float,
@@ -290,6 +447,9 @@ def classify_page(
         or ("scanned" if requires_ocr else "digital")
     )
     chart_bboxes = [c["bbox"] for c in charts]
+    page_number = int(inspection.get("page_number", 0) or 0)
+    kpi_evidence = _extract_kpi_visual_evidence(tokens, page_number)
+    has_infographic = len(kpi_evidence) >= 2
 
     meaningful_images = [
         img
@@ -301,6 +461,24 @@ def classify_page(
     has_table, table_conf, table_evidence = _detect_financial_table_signal(
         tokens, pixel_w, pixel_h, chart_bboxes
     )
+    has_vector_kpi_cards = any(t.get("visual_region_kind") == "kpi_card" for t in tokens)
+    # Financial tables have their own row/cell evidence model; large cell values
+    # must not be reinterpreted as infographic cards.
+    if has_table and not (has_vector_kpi_cards and requires_ocr):
+        has_infographic = False
+        kpi_evidence = []
+    elif has_table:
+        has_table = False
+        table_conf = 0.0
+        table_evidence = {**table_evidence, "suppressed_as_vector_infographic": True}
+    if (
+        has_infographic
+        and not table_evidence.get("header_keywords")
+        and int(table_evidence.get("multi_column_rows", 0)) < 3
+    ):
+        has_table = False
+        table_conf = 0.0
+        table_evidence = {**table_evidence, "suppressed_as_infographic": True}
 
     # Exclude decorative/chart boxes, but do NOT blind classification to full-page scans or OCR regions.
     page_area = max(1.0, pixel_w * pixel_h)
@@ -337,6 +515,10 @@ def classify_page(
                 excluded_bboxes=chart_bboxes + non_text_image_bboxes,
             )
         )
+    if has_infographic:
+        has_non_financial_table = False
+        non_fin_table_conf = 0.0
+        non_fin_table_evidence = {"suppressed_as_infographic": True}
 
     has_image = len(meaningful_images) > 0
     has_chart = len(charts) > 0
@@ -371,6 +553,9 @@ def classify_page(
     labels: list[str] = []
     scores: dict[str, float] = {}
 
+    if has_infographic:
+        labels.append("INFOGRAPHIC")
+        scores["INFOGRAPHIC"] = 0.88
     if has_table:
         labels.append("FINANCIAL_TABLE")
         scores["FINANCIAL_TABLE"] = table_conf
@@ -470,6 +655,7 @@ def classify_page(
         "routing": routing,
         "evidence": {
             "financial_table": table_evidence,
+            "infographic": {"kpis": kpi_evidence},
             "non_financial_table": non_fin_table_evidence,
             "chart_count": len(charts),
             "meaningful_image_count": len(meaningful_images),

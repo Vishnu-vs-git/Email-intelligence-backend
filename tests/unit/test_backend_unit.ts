@@ -17,6 +17,27 @@ import {
 import { fallbackRerankChunks } from "../../src/services/retrieval/fallback-reranking.service.js";
 import { askQuestionSchema } from "../../src/validators/question.validator.js";
 import app from "../../src/app.js";
+import { strictThenFallback } from "../../src/services/retrieval/keyword-search.service.js";
+
+test("keyword search uses strict results without invoking fallback", async () => {
+  let fallbackCalled = false;
+  const results = await strictThenFallback(
+    async () => ["strict-match"],
+    async () => { fallbackCalled = true; return ["fallback-match"]; }
+  );
+  assert.deepEqual(results, ["strict-match"]);
+  assert.equal(fallbackCalled, false);
+});
+
+test("keyword search invokes controlled fallback only when strict search is empty", async () => {
+  let fallbackCalls = 0;
+  const results = await strictThenFallback(
+    async () => [],
+    async () => { fallbackCalls += 1; return ["or-match"]; }
+  );
+  assert.deepEqual(results, ["or-match"]);
+  assert.equal(fallbackCalls, 1);
+});
 
 test("EML validator accepts valid RFC822 .eml header content", () => {
   assert.doesNotThrow(() =>

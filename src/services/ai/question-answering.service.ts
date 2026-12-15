@@ -6,7 +6,11 @@ import {
   type HybridSearchResult,
 } from "../retrieval/hybrid-search.service.js";
 import type { RetrievalFilters } from "../retrieval/vector-search.service.js";
-import { rerankChunks } from "../retrieval/reranking.service.js";
+import {
+  rerankChunks,
+  selectContextChunksWithSiblingTables,
+} from "../retrieval/reranking.service.js";
+import { rerankWithFastEmbed } from "../retrieval/fastembed-reranking.service.js";
 import { fallbackRerankChunks } from "../retrieval/fallback-reranking.service.js";
 import { buildContext, type ContextSource } from "./context-builder.service.js";
 import { generateAnswer, type GeneratedAnswer } from "./answer-generation.service.js";
@@ -20,6 +24,7 @@ import {
 } from "./answer-verification.service.js";
 import type { VerifiedCalculation } from "./financial-calculator.service.js";
 import { ApiError } from "../../utils/api-error.js";
+import { isAbortError, throwIfAborted } from "../../utils/abort.js";
 
 export interface QuestionAnsweringDependencies {
   verifyDocumentAccess?: (
@@ -34,8 +39,13 @@ export interface QuestionAnsweringDependencies {
     deps?: HybridSearchDependencies
   ) => Promise<HybridSearchResult[]>;
   rerankChunks?: typeof rerankChunks;
+  rerankWithFastEmbed?: typeof rerankWithFastEmbed;
   generateAnswer?: (query: string, context: ReturnType<typeof buildContext>) => Promise<GeneratedAnswer>;
-  generateOllamaAnswer?: (query: string, context: ReturnType<typeof buildContext>) => Promise<GeneratedAnswer>;
+  generateOllamaAnswer?: (
+    query: string,
+    context: ReturnType<typeof buildContext>,
+    options?: { signal?: AbortSignal }
+  ) => Promise<GeneratedAnswer>;
   generateFallbackAnswer?: (params: {
     question: string;
     context: ReturnType<typeof buildContext>;
@@ -43,18 +53,50 @@ export interface QuestionAnsweringDependencies {
   verifyAnswer?: (
     query: string,
     generatedAnswer: GeneratedAnswer,
-    context: ReturnType<typeof buildContext>
+    context: ReturnType<typeof buildContext>,
+    options?: { signal?: AbortSignal }
   ) => Promise<AnswerVerificationResult>;
 }
 
+export function resolveDefaultMaxContextChunks(): number {
+  const parsed = Number(
+    process.env.QA_DEFAULT_MAX_CONTEXT_CHUNKS ?? env.qaDefaultMaxContextChunks ?? 3
+  );
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 20) {
+    return parsed;
+  }
+  return 3;
+}
+
 export type AnswerProvider = "ollama" | "gemini";
+export type RerankProvider = "fastembed" | "gemini" | "fallback";
+
+export function resolveRerankProvider(override?: string): RerankProvider {
+  const raw = (override ?? process.env.RERANK_PROVIDER ?? env.rerankProvider ?? "fastembed")
+    .trim()
+    .toLowerCase();
+
+  if (raw === "local" || raw === "fastembed") {
+    return "fastembed";
+  }
+  if (raw === "gemini") {
+    return "gemini";
+  }
+  if (raw === "fallback") {
+    return "fallback";
+  }
+
+  throw new ApiError(500, `Unsupported reranking provider: ${raw}`);
+}
 
 export interface QuestionAnsweringOptions {
   filters?: RetrievalFilters;
   maxContextChunks?: number;
   provider?: AnswerProvider;
+  rerankProvider?: RerankProvider;
   verificationProvider?: VerificationProvider;
   allowOllamaFallback?: boolean;
+  signal?: AbortSignal;
   deps?: QuestionAnsweringDependencies;
 }
 
@@ -65,7 +107,7 @@ export interface QuestionAnsweringResult {
   isCitationValid: boolean;
   insufficientEvidence: boolean;
   generationUnavailable?: boolean;
-  rerankingStrategy: "gemini" | "fallback";
+  rerankingStrategy: "fastembed" | "gemini" | "fallback";
   answerProvider?: "ollama" | "gemini" | "ollama_fallback" | "unavailable";
   sources: ContextSource[];
   verificationErrors: string[];
@@ -112,7 +154,7 @@ async function defaultVerifyDocumentAccess(
 function buildGenerationUnavailableResult(params: {
   question: string;
   errorMessage: string;
-  rerankingStrategy: "gemini" | "fallback";
+  rerankingStrategy: "fastembed" | "gemini" | "fallback";
   sources: ContextSource[];
 }): QuestionAnsweringResult {
   return {
@@ -144,6 +186,8 @@ export async function answerQuestion(
   }
 
   const deps = options.deps ?? {};
+  throwIfAborted(options.signal, "Question answering canceled by client");
+
   const primaryProvider = resolveAnswerProvider(options.provider);
   const checkAccess = deps.verifyDocumentAccess ?? defaultVerifyDocumentAccess;
   if (options.filters?.documentId) {
@@ -154,16 +198,20 @@ export async function answerQuestion(
     );
   }
 
+  throwIfAborted(options.signal, "Question answering canceled by client");
   const runHybrid = deps.hybridSearch ?? hybridSearch;
   const hybridResults = await runHybrid(question, 10, options.filters);
+  throwIfAborted(options.signal, "Question answering canceled by client");
 
   if (hybridResults.length === 0) {
-    const emptyContext = buildContext([], 5);
+    const emptyContext = buildContext([], resolveDefaultMaxContextChunks());
     const runEmptyGenerate =
       primaryProvider === "ollama"
         ? deps.generateOllamaAnswer ?? generateAnswerWithLocalQwen35
         : deps.generateAnswer ?? generateAnswer;
-    const emptyAnswer = await runEmptyGenerate(question, emptyContext);
+    const emptyAnswer = await runEmptyGenerate(question, emptyContext, {
+      signal: options.signal,
+    });
     return {
       question,
       answer: emptyAnswer.answer,
@@ -184,47 +232,101 @@ export async function answerQuestion(
   }
 
   let rerankedResults;
-  let rerankingStrategy: "gemini" | "fallback" = "gemini";
+  let rerankingStrategy: "fastembed" | "gemini" | "fallback";
 
-  const runRerank = deps.rerankChunks ?? rerankChunks;
-  try {
-    rerankedResults = await runRerank(question, hybridResults);
-  } catch (error) {
-    if (
-      error instanceof ApiError &&
-      [429, 503].includes(error.statusCode)
-    ) {
-      console.warn(
-        "Gemini reranking unavailable. Using fallback reranking."
-      );
+  // Preserve unit tests that inject a mock `deps.rerankChunks` without setting `rerankProvider`.
+  if (deps.rerankChunks && !options.rerankProvider) {
+    rerankingStrategy = "gemini";
+    try {
+      rerankedResults = await deps.rerankChunks(question, hybridResults);
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        [429, 503].includes(error.statusCode)
+      ) {
+        console.warn(
+          "Gemini reranking unavailable. Using fallback reranking."
+        );
+        rerankedResults = fallbackRerankChunks(hybridResults);
+        rerankingStrategy = "fallback";
+      } else {
+        throw error;
+      }
+    }
+  } else {
+    const provider = resolveRerankProvider(options.rerankProvider);
+
+    if (provider === "fallback") {
       rerankedResults = fallbackRerankChunks(hybridResults);
       rerankingStrategy = "fallback";
+    } else if (provider === "gemini") {
+      rerankingStrategy = "gemini";
+      const runGeminiRerank = deps.rerankChunks ?? rerankChunks;
+      try {
+        rerankedResults = await runGeminiRerank(question, hybridResults);
+      } catch (error) {
+        if (
+          error instanceof ApiError &&
+          [429, 503].includes(error.statusCode)
+        ) {
+          console.warn(
+            "Gemini reranking unavailable. Using fallback reranking."
+          );
+          rerankedResults = fallbackRerankChunks(hybridResults);
+          rerankingStrategy = "fallback";
+        } else {
+          throw error;
+        }
+      }
     } else {
-      throw error;
+      rerankingStrategy = "fastembed";
+      const runFastEmbedRerank =
+        deps.rerankWithFastEmbed ?? rerankWithFastEmbed;
+      try {
+        rerankedResults = await runFastEmbedRerank(question, hybridResults, {
+          signal: options.signal,
+        });
+      } catch (error) {
+        if (isAbortError(error) || options.signal?.aborted) {
+          throw error;
+        }
+        const message =
+          error instanceof Error ? error.message : String(error);
+        console.warn(
+          `FastEmbed reranking unavailable (${message}). Using fallback reranking.`
+        );
+        rerankedResults = fallbackRerankChunks(hybridResults);
+        rerankingStrategy = "fallback";
+      }
     }
   }
 
-  const siblingCount = rerankedResults.filter(
-    (r) => r.expansionSource === "sibling_table"
-  ).length;
-  const effectiveMaxChunks =
-    options.maxContextChunks ??
-    (siblingCount > 0 ? Math.min(10, 5 + siblingCount) : 5);
+  throwIfAborted(options.signal, "Question answering canceled by client");
 
-  const context = buildContext(rerankedResults, effectiveMaxChunks);
+  const baseMaxChunks =
+    options.maxContextChunks ?? resolveDefaultMaxContextChunks();
+  const { selectedChunks, effectiveMaxChunks } =
+    selectContextChunksWithSiblingTables(rerankedResults, baseMaxChunks);
+
+  const context = buildContext(selectedChunks, effectiveMaxChunks);
   const runGenerateGemini = deps.generateAnswer ?? generateAnswer;
   const runGenerateOllama = deps.generateOllamaAnswer ?? generateAnswerWithLocalQwen35;
   const runVerify =
     deps.verifyAnswer ??
-    ((q: string, gen: GeneratedAnswer, ctx: ReturnType<typeof buildContext>) =>
-      verifyAnswer(
-        q,
-        gen,
-        ctx,
-        options.verificationProvider
+    ((
+      q: string,
+      gen: GeneratedAnswer,
+      ctx: ReturnType<typeof buildContext>,
+      verifyOpts?: { signal?: AbortSignal }
+    ) =>
+      verifyAnswer(q, gen, ctx, {
+        ...(options.verificationProvider
           ? { provider: options.verificationProvider }
-          : undefined
-      ));
+          : {}),
+        ...(verifyOpts?.signal ?? options.signal
+          ? { signal: verifyOpts?.signal ?? options.signal }
+          : {}),
+      }));
 
   const fallbackEnabled =
     options.allowOllamaFallback === true ||
@@ -236,8 +338,13 @@ export async function answerQuestion(
 
   if (primaryProvider === "ollama") {
     try {
-      generatedAnswer = await runGenerateOllama(question, context);
+      generatedAnswer = await runGenerateOllama(question, context, {
+        signal: options.signal,
+      });
     } catch (error) {
+      if (isAbortError(error) || options.signal?.aborted) {
+        throw error;
+      }
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       return buildGenerationUnavailableResult({
@@ -276,7 +383,10 @@ export async function answerQuestion(
     }
   }
 
-  const verification = await runVerify(question, generatedAnswer, context);
+  throwIfAborted(options.signal, "Question answering canceled by client");
+  const verification = await runVerify(question, generatedAnswer, context, {
+    signal: options.signal,
+  });
 
   const insufficientEvidence =
     generatedAnswer.insufficientEvidence === true ||

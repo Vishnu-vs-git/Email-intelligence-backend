@@ -21,11 +21,16 @@ quarantine/
 venv/
 __pycache__/
 *.py[cod]
+*.pyo
 
 # Python testing and cache
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.cache/
+local-reranker/.cache/
+*.cache
+*.onnx
 .coverage
 htmlcov/
 

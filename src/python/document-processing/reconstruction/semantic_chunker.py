@@ -555,6 +555,50 @@ def chunk_reconstructed_document(
             ch_obj.pop("_body", None)
             all_chunks.append(ch_obj)
 
+        # Keep card metrics as compact, directly retrievable visual evidence. Their
+        # captions, units, period, page, bbox, confidence and OCR provenance stay linked.
+        visual_kpis = (
+            (page.get("classification") or {}).get("evidence", {}).get("infographic", {}).get("kpis", [])
+        )
+        for kpi in visual_kpis:
+            label = str(kpi.get("metric_label") or "Unlabeled metric").strip()
+            value = str(kpi.get("value") or "").strip()
+            if not value:
+                continue
+            unit = str(kpi.get("unit") or "").strip()
+            period = str(kpi.get("reporting_period") or "").strip()
+            content = (
+                f"[Infographic KPI | Page {page_num}] Metric: {label}; Value: {value}"
+                + (f"; Unit: {unit}" if unit else "")
+                + (f"; Reporting period: {period}" if period else "")
+            )
+            bbox = kpi.get("bbox")
+            all_chunks.append({
+                "document_id": doc_id,
+                "page_number": page_num,
+                "printed_page_number": printed_page,
+                "chunk_index": chunk_idx_on_page,
+                "content": content,
+                "content_type": "INFOGRAPHIC",
+                "heading_context": label,
+                "source_coordinates": {"bbox": bbox},
+                "extraction_method": kpi.get("extraction_method", "visual_kpi_extraction"),
+                "confidence": kpi.get("ocr_confidence"),
+                "token_count": _estimate_tokens(content),
+                "start_char": None,
+                "end_char": None,
+                "content_hash": _sha256_text(content),
+                "metadata": _base_provenance_meta(
+                    page_num,
+                    printed_page,
+                    {"metric_label": label, "value": value, "unit": unit or None,
+                     "reporting_period": period or None,
+                     "visual_evidence": True,
+                     "offsets_basis": "structured_visual_evidence"},
+                ),
+            })
+            chunk_idx_on_page += 1
+
         # 2. Financial & general table chunks respecting both row limit and character/token budget.
         for table in page.get("tables", []):
             rows = table.get("rows", [])

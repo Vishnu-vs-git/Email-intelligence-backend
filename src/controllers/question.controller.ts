@@ -4,12 +4,30 @@ import { getAuthenticatedActor } from "../middlewares/auth.middleware.js";
 import { askQuestionSchema } from "../validators/question.validator.js";
 import { answerQuestion } from "../services/ai/question-answering.service.js";
 import { ApiError } from "../utils/api-error.js";
+import { createAbortError, isAbortError } from "../utils/abort.js";
 
 export async function askQuestionController(
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  const abortController = new AbortController();
+
+  const onResponseClose = () => {
+    // Only abort if the response has NOT completed writing its HTTP payload.
+    if (!res.writableEnded) {
+      abortController.abort(
+        createAbortError("Client disconnected before response completed")
+      );
+    }
+  };
+  const onResponseFinish = () => {
+    res.removeListener("close", onResponseClose);
+  };
+
+  res.on("close", onResponseClose);
+  res.once("finish", onResponseFinish);
+
   try {
     const actor = getAuthenticatedActor(req);
     const validationResult = askQuestionSchema.safeParse(req.body);
@@ -49,7 +67,12 @@ export async function askQuestionController(
         pageNumber,
       },
       maxContextChunks,
+      signal: abortController.signal,
     });
+
+    if (res.writableEnded || res.headersSent || abortController.signal.aborted) {
+      return;
+    }
 
     res.status(200).json({
       success: true,
@@ -57,6 +80,18 @@ export async function askQuestionController(
       data: result,
     });
   } catch (error) {
+    if (isAbortError(error) || abortController.signal.aborted) {
+      if (!res.writableEnded && !res.headersSent) {
+        res.status(499).json({
+          success: false,
+          message: "Request canceled by client",
+        });
+      }
+      return;
+    }
     next(error);
+  } finally {
+    res.removeListener("close", onResponseClose);
+    res.removeListener("finish", onResponseFinish);
   }
 }

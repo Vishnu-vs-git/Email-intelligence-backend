@@ -1,6 +1,7 @@
 import type { GeneratedAnswer } from "./answer-generation.service.js";
 import type { BuiltContext } from "./context-builder.service.js";
 import { env } from "../../config/env.js";
+import { isAbortError, throwIfAborted } from "../../utils/abort.js";
 import {
   DEFAULT_GENERATION_MODEL,
   generateContentWithRetry,
@@ -47,6 +48,7 @@ export type VerificationProvider = "ollama" | "gemini";
 
 export interface VerifyAnswerOptions {
   provider?: VerificationProvider;
+  signal?: AbortSignal;
   ollamaVerifyFn?: (
     params: VerifyEvidenceWithQwen35Params
   ) => Promise<EvidenceEvaluation>;
@@ -254,6 +256,76 @@ export function validateCitations(
   );
 }
 
+export function selectCitedVerificationEvidence(
+  generatedAnswer: GeneratedAnswer,
+  context: BuiltContext,
+  verifiedCalculations: VerifiedCalculation[] = []
+): { evidenceText: string; missingCitation: boolean } {
+  const sourceBlocks = new Map<string, string>();
+  const sourceOrder: string[] = [];
+  const blockRegex = /<source id="(S\d+)">([\s\S]*?)<\/source>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = blockRegex.exec(context.contextText)) !== null) {
+    const id = match[1].toUpperCase();
+    sourceBlocks.set(id, match[0]);
+    if (!sourceOrder.includes(id)) {
+      sourceOrder.push(id);
+    }
+  }
+
+  const citedIds = extractInlineCitationIds(generatedAnswer.answer ?? "");
+  for (const calc of verifiedCalculations) {
+    for (const op of calc.operands) {
+      const normalized = op.sourceId.trim().toUpperCase();
+      if (/^S\d+$/.test(normalized) && !citedIds.includes(normalized)) {
+        citedIds.push(normalized);
+      }
+    }
+  }
+
+  if (citedIds.length === 0) {
+    if (generatedAnswer.insufficientEvidence === true) {
+      const fallbackBlocks = sourceOrder
+        .slice(0, 2)
+        .map((id) => sourceBlocks.get(id))
+        .filter((b): b is string => Boolean(b));
+      return {
+        evidenceText:
+          fallbackBlocks.length > 0
+            ? fallbackBlocks.join("\n\n")
+            : context.contextText,
+        missingCitation: false,
+      };
+    }
+    return { evidenceText: "", missingCitation: true };
+  }
+
+  if (sourceBlocks.size === 0) {
+    return { evidenceText: context.contextText, missingCitation: false };
+  }
+
+  const matchedBlocks: string[] = [];
+  const missingCitedIds: string[] = [];
+  for (const id of citedIds) {
+    const block = sourceBlocks.get(id);
+    if (block) {
+      matchedBlocks.push(block);
+    } else {
+      missingCitedIds.push(id);
+    }
+  }
+
+  const suffix =
+    missingCitedIds.length > 0
+      ? `\n\nMISSING_CITED_SOURCES: ${missingCitedIds.join(", ")} (not present in retrieved context)`
+      : "";
+
+  return {
+    evidenceText: `${matchedBlocks.join("\n\n")}${suffix}`.trim(),
+    missingCitation: false,
+  };
+}
+
 export async function verifyAnswerEvidence(
   query: string,
   generatedAnswer: GeneratedAnswer,
@@ -261,6 +333,8 @@ export async function verifyAnswerEvidence(
   verifiedCalculations: VerifiedCalculation[] = [],
   options: VerifyAnswerOptions = {}
 ): Promise<EvidenceEvaluation> {
+  throwIfAborted(options.signal, "Verification canceled by client");
+
   if (!query.trim()) {
     throw new Error("Search query cannot be empty");
   }
@@ -273,6 +347,20 @@ export async function verifyAnswerEvidence(
     return {
       isSupported: false,
       explanation: "No document evidence is available.",
+    };
+  }
+
+  const selectedEvidence = selectCitedVerificationEvidence(
+    generatedAnswer,
+    context,
+    verifiedCalculations
+  );
+
+  if (selectedEvidence.missingCitation) {
+    return {
+      isSupported: false,
+      explanation:
+        "Answer lacks inline source citations to verify against retrieved evidence.",
     };
   }
 
@@ -303,7 +391,7 @@ GENERATED ANSWER:
 ${generatedAnswer.answer}
 
 DOCUMENT EVIDENCE:
-${context.contextText}${derivedSection}
+${selectedEvidence.evidenceText}${derivedSection}
 
 INSTRUCTIONS:
 1. Evaluate all factual claims, financial values, currencies, units, signs/parentheses, zero vs [EMPTY]/[MISSING] distinctions, and inline [S#] source references in the generated answer against the original retrieved DOCUMENT EVIDENCE above.
@@ -336,8 +424,11 @@ Return ONLY valid JSON:
   if (provider === "ollama") {
     const runOllamaVerify = options.ollamaVerifyFn ?? verifyEvidenceWithQwen35;
     try {
-      return await runOllamaVerify({ prompt });
+      return await runOllamaVerify({ prompt, signal: options.signal });
     } catch (error) {
+      if (isAbortError(error) || options.signal?.aborted) {
+        throw error;
+      }
       const msg = error instanceof Error ? error.message : String(error);
       return {
         isSupported: false,
@@ -395,6 +486,7 @@ export async function verifyAnswer(
   context: BuiltContext,
   options: VerifyAnswerOptions = {}
 ): Promise<AnswerVerificationResult> {
+  throwIfAborted(options.signal, "Verification canceled by client");
   const verificationErrors: string[] = [];
 
   if (!context.contextText.trim() || context.sources.length === 0) {

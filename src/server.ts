@@ -24,6 +24,10 @@ async function startServer() {
     const server = app.listen(PORT, () => {
       console.log(`Server running at http://localhost:${PORT}`);
     });
+    // Allow long-running local CPU Q&A requests (>300s default in Node) while honoring client abort disconnects.
+    server.requestTimeout = Number(
+      process.env.HTTP_REQUEST_TIMEOUT_MS || 600_000
+    );
 
     const shutdown = async () => {
       await stopBullMQWorkers();
